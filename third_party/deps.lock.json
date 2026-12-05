@@ -1,0 +1,63 @@
+{
+  "$comment": "第三方依赖锁定清单。引导脚本（build_deps.sh / bootstrap_deps.ps1）据此获取并校验源码包，子模块按 commit 检出。发布后的 Release 附件禁止替换——内容变更会导致 SHA256 失配，需新建 tag。",
+  "tarballs": {
+    "libdatachannel-0.25.0-full.tar.gz": {
+      "sha256": "37074fa5b16b55cf64647f81ae79d0aea9faca1f8822d4324fa7778956cbfecb",
+      "sources": [
+        "https://github.com/JACKEY666911/WebRtcVoice/releases/download/deps-v1/libdatachannel-0.25.0-full.tar.gz"
+      ]
+    },
+    "libdatachannel-0.25.0.tar.gz": {
+      "sha256": "319a49bce81255bbac4ee28d1e3a8e12b1466030705319de4a4ed566541dc34a",
+      "sources": [
+        "https://github.com/JACKEY666911/WebRtcVoice/releases/download/deps-v1/libdatachannel-0.25.0.tar.gz",
+        "https://github.com/paullouisageneau/libdatachannel/releases/download/v0.25.0/libdatachannel-0.25.0.tar.gz"
+      ]
+    },
+    "webrtc-audio-processing-v2.1-src.tar.gz": {
+      "sha256": "5a3f135a1d313d03b767444d04f5bf7898fcb718798edb59a3881ef5aef797c8",
+      "sources": [
+        "https://github.com/JACKEY666911/WebRtcVoice/releases/download/deps-v1/webrtc-audio-processing-v2.1-src.tar.gz",
+        "https://www.freedesktop.org/software/webrtc-audio-processing/webrtc-audio-processing-v2.1-src.tar.gz"
+      ]
+    },
+    "opus-1.5.2.tar.gz": {
+      "sha256": "65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1",
+      "sources": [
+        "https://github.com/JACKEY666911/WebRtcVoice/releases/download/deps-v1/opus-1.5.2.tar.gz",
+        "https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz",
+        "https://mirrors.ustc.edu.cn/xiph/opus/opus-1.5.2.tar.gz"
+      ]
+    },
+    "openssl-3.0.15.tar.gz": {
+      "sha256": "23c666d0edf20f14249b3d8f0368acaee9ab585b09e1de82107c66e1f3ec9533",
+      "sources": [
+        "https://github.com/JACKEY666911/WebRtcVoice/releases/download/deps-v1/openssl-3.0.15.tar.gz",
+        "https://www.openssl.org/source/openssl-3.0.15.tar.gz",
+        "https://mirrors.tuna.tsinghua.edu.cn/openssl/source/openssl-3.0.15.tar.gz"
+      ]
+    }
+  },
+  "submodules": {
+    "json": {
+      "url": "https://github.com/nlohmann/json.git",
+      "sha": "55f93686c01528224f448c19128836e7df245f72"
+    },
+    "libjuice": {
+      "url": "https://github.com/paullouisageneau/libjuice.git",
+      "sha": "9924b454794e00237192c799b7d07d9c7b00af2e"
+    },
+    "libsrtp": {
+      "url": "https://github.com/cisco/libsrtp.git",
+      "sha": "d33b8ffb1491a0b4b58a206889f09800cf7310ab"
+    },
+    "plog": {
+      "url": "https://github.com/SergiusTheBest/plog.git",
+      "sha": "94899e0b926ac1b0f4750bfbd495167b4a6ae9ef"
+    },
+    "usrsctp": {
+      "url": "https://github.com/paullouisageneau/usrsctp.git",
+      "sha": "6a768c4618ca2442cfda21064075f84ff94c1863"
+    }
+  }
+}

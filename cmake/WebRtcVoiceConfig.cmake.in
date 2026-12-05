@@ -1,0 +1,50 @@
+@PACKAGE_INIT@
+
+# WebRtcVoice 消费入口：find_package(WebRtcVoice CONFIG REQUIRED)
+#   目标：WebRtcVoice::WebRtcVoice（头文件/导出宏随目标自动传播）
+include(CMakeFindDependencyMacro)
+include("${CMAKE_CURRENT_LIST_DIR}/WebRtcVoiceTargets.cmake")
+
+# 静态库消费：导出目标里 PRIVATE 依赖以 $<LINK_ONLY> 形式保留了构建期目标名
+# （LibDataChannel::LibDataChannel / Opus::opus / webrtc_apm / vc_nlohmann_json），
+# 这里补占位 INTERFACE 目标，并把安装时捆绑的私有依赖产物与系统依赖挂上去。
+# 动态库的 .so/.dll 已自包含，无需处理。
+if(NOT @WEBRTCVOICE_BUILD_SHARED@)
+    set(_vcl "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_LIBDIR@/vclibs")
+    file(GLOB _vc_dep_libs "${_vcl}/*.@VC_LIB_EXT@")
+    if(NOT _vc_dep_libs)
+        message(FATAL_ERROR
+            "WebRtcVoice static SDK missing bundled dependencies under ${_vcl}")
+    endif()
+
+    find_dependency(Threads)
+    find_dependency(OpenSSL)
+    if(UNIX AND NOT APPLE)
+        find_dependency(ALSA)
+    endif()
+
+    foreach(_t LibDataChannel::LibDataChannel Opus::opus webrtc_apm vc_nlohmann_json)
+        if(NOT TARGET ${_t})
+            add_library(${_t} INTERFACE IMPORTED)
+        endif()
+    endforeach()
+
+    if(WIN32)
+        find_dependency(Opus)
+        # 捆绑库挂到 webrtc_apm 占位；OpenSSL 系统库挂到 ldc 占位
+        target_link_libraries(webrtc_apm INTERFACE ${_vc_dep_libs})
+        target_link_libraries(LibDataChannel::LibDataChannel
+            INTERFACE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+    else()
+        find_library(VC_OPUS_LIB NAMES opus REQUIRED)
+        # 捆绑静态库互相引用，start-group 消除链接顺序问题
+        target_link_libraries(webrtc_apm INTERFACE
+            "-Wl,--start-group" ${_vc_dep_libs} "-Wl,--end-group"
+            OpenSSL::SSL OpenSSL::Crypto Threads::Threads m ${CMAKE_DL_LIBS})
+        target_link_libraries(Opus::opus INTERFACE "${VC_OPUS_LIB}")
+        # SDK 以 C++ 实现，C 语言消费方静态链接时需显式带 C++ 运行时
+        target_link_libraries(WebRtcVoice::WebRtcVoice INTERFACE stdc++)
+    endif()
+endif()
+
+check_required_components(WebRtcVoice)

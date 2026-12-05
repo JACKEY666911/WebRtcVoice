@@ -1,0 +1,36 @@
+# 构建产物
+build/
+build-static/
+deps-build/
+dist/
+
+# 第三方依赖源码包：不入库，由 deps.lock.json + 引导脚本按 SHA256 获取
+third_party/*.tar.gz
+third_party/*.tar.xz
+third_party/*.zip
+third_party/*.part
+
+# 本地依赖产物（解包目录与安装产物不入库）
+third_party/libdatachannel-*/
+third_party/ldc-install/
+third_party/ldc-install-static/
+third_party/webrtc_apm/
+third_party/opus-install/
+third_party/webrtc-audio-processing-*/
+third_party/apm-staging/
+third_party/openssl/
+
+# 交付包与日志
+WebRtcVoice-*.tar.gz
+*.log
+
+# 内部设计文档：仅本地维护，不入库
+WebRtcVoice-V1.md
+WebRtcVoice-开发说明.md
+
+# IDE / 工具残留
+.cache/
+.vscode/
+.trae/
+.screenshots/
+compile_commands.json

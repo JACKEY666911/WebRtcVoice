@@ -4,7 +4,7 @@
 
 ```
 状态：MVP 完成                 ABI：已冻结（只增不改）        构建：CMake ≥ 3.20
-Linux：ctest 11/11（GCC, Release）    Windows：ctest 4/4 通过（当时；selftest/pacing/jitter/start_failure/callback_selfstop/engine_p2/rtp_header 待复验）
+Linux：ctest 11/11（GCC, Release）    Windows：ctest 11/11（VS2022 Release；有声卡真机设备自检、热插拔通过；无声卡环境 device/selftest/smoke/net_loopback 自动 SKIP）
 ```
 
 ## 特性
@@ -56,7 +56,7 @@ transport/                  libdatachannel 封装、RTP 打包、ICE restart
 audio/                      媒体管线、设备层(ALSA/WASAPI)、APM、Opus、抖动缓冲
 signaling/                  信令内部接口 + WebSocket 参考适配器
 common/                     日志、回调线程、SPSC 无锁队列
-tests/                      smoke / engine_p2 / net_loopback / device / selftest / pacing / start_failure / callback_selfstop / jitter / statemachine
+tests/                      smoke / engine_p2 / net_loopback / device / selftest / pacing / start_failure / callback_selfstop / jitter / rtp_header / statemachine
 third_party/                依赖锁定清单（deps.lock.json）与本地构建产物
 cmake/                      CMake 包模板（WebRtcVoiceConfig.cmake.in）
 WebRtcVoice-V1.md            权威设计文档（本地维护，不入库）
@@ -134,7 +134,7 @@ ctest --test-dir build --output-on-failure
 ```
 
 期望 **11/11 通过**（smoke / engine_p2 / net_loopback / device / selftest / pacing / start_failure / callback_selfstop / jitter / rtp_header / statemachine），Windows 加 `-C Release`。
-`selftest` 在无音频设备的 CI 环境会自动 SKIP（仍计为通过）；`pacing` 用假设备验证播放节拍，不依赖硬件。
+无音频设备时 `device` / `selftest` / `smoke` / `net_loopback` 自动 SKIP（仍计为通过）；`pacing`、`jitter`、`rtp_header`、`start_failure`、`callback_selfstop`、`engine_p2` 为纯软件测试，不依赖硬件。
 库产物在 `build/`；`bash build_deps.sh dist` 另出 `dist/lib/linux-x64/`。
 
 ### 手工构建（依赖已就绪时）
@@ -262,8 +262,8 @@ target_link_libraries(app PRIVATE WebRtcVoice::WebRtcVoice)
 
 | 测试 | 覆盖 |
 |---|---|
-| `smoke` | C ABI、状态迁移、单路拒呼、回调串行、NULL 安全 |
-| `net_loopback` | 双引擎回环 ICE+DTLS 建连、统计、挂断闭环 |
+| `smoke` | C ABI、状态迁移、单路拒呼、回调串行、NULL 安全（无音频设备时 SKIP） |
+| `net_loopback` | 双引擎回环 ICE+DTLS 建连、统计、挂断闭环（无音频设备时 SKIP） |
 | `device` | 平台音频设备环回 + Opus 编解码往返（无音频端点时设备部分 SKIP） |
 | `selftest` | 音频设备自检 C API：设备接入、2s 电平查询、自检期间拒呼（无音频设备时 SKIP） |
 | `pacing` | 播放节拍：假设备 + 虚拟时钟，断言 2 秒渲染 ≈200 帧（10ms/帧），防泵帧超速（审计 P0 回归） |
@@ -280,7 +280,7 @@ target_link_libraries(app PRIVATE WebRtcVoice::WebRtcVoice)
 
 - `rtt_ms` 取 RTCP RR（约 1s 粒度）；丢包/抖动为接收侧统计（RFC 3550 序号 + 到达间隔），与对端实现存在正常差异
 - 仅局域网 host 候选（STUN/TURN 未实现）
-- WASAPI 编译/链接/运行已验证，真机有声卡设备的采集/播放终验待做
+- WASAPI 编译/链接/运行已验证；有声卡真机的设备自检（采集/播放/电平）与热插拔/设备切换均已通过
 - 自检与通话均使用系统默认输入/输出设备（未提供设备枚举/切换）
 - `codec_priority` 当前仅支持 0（Opus）；传 1（G.711）时 `vc_engine_init` 返回 `VC_ERR_NOT_SUPPORTED`
 - 信令回调（`send_offer` / `send_answer` / `send_ice` / `send_hangup`）内禁止重入引擎或调用 `vc_engine_destroy`，需在回调返回后由调用方线程销毁

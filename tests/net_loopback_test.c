@@ -173,6 +173,16 @@ int main(void) {
     cb.on_ice_state = OnIceState;
     cb.user_data = g_ea;
     if (vc_engine_init(g_ea, &cb) != VC_OK) FAIL("init(A)");
+
+    /* 无音频设备时媒体严格启动必然失败：先探测，按 SKIP 处理（与 device/selftest 一致） */
+    if (vc_start_selftest(g_ea, 1, 1) == VC_ERR_MEDIA_DEVICE_OPEN) {
+        printf("net_loopback: SKIP (no audio device)\n");
+        vc_engine_destroy(g_eb);
+        vc_engine_destroy(g_ea);
+        return 0;
+    }
+    vc_stop_selftest(g_ea);
+
     cb.user_data = g_eb;
     if (vc_engine_init(g_eb, &cb) != VC_OK) FAIL("init(B)");
 
@@ -196,7 +206,15 @@ int main(void) {
     /* B 应答 */
     if (vc_on_incoming_call(g_eb, "peer-A", g_offer_a, &g_call_b) != VC_OK)
         FAIL("on_incoming_call(B)");
-    if (vc_answer(g_eb, g_call_b) != VC_OK) FAIL("answer(B)");
+    const int answer_rc = vc_answer(g_eb, g_call_b);
+    if (answer_rc == VC_ERR_MEDIA_DEVICE_OPEN) {
+        /* 无音频设备时媒体严格启动必然失败：按 SKIP 处理（与 device/selftest 一致） */
+        printf("net_loopback: SKIP (no audio device)\n");
+        vc_engine_destroy(g_eb);
+        vc_engine_destroy(g_ea);
+        return 0;
+    }
+    if (answer_rc != VC_OK) FAIL("answer(B)");
 
     /* 等待双方 ICE+DTLS 建立（局域网回环应远快于 2s） */
     int waited = 0;

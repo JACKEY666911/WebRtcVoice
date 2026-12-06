@@ -314,6 +314,7 @@ if(WEBRTCVOICE_BUILD_TESTS)
     target_link_libraries(vc_pacing_test PRIVATE Opus::opus webrtc_apm Threads::Threads)
     if(MSVC)
         target_compile_options(vc_pacing_test PRIVATE /utf-8)
+        target_link_libraries(vc_pacing_test PRIVATE winmm.lib)
     endif()
     add_test(NAME pacing COMMAND vc_pacing_test)
 
@@ -332,6 +333,7 @@ if(WEBRTCVOICE_BUILD_TESTS)
     target_link_libraries(vc_start_failure_test PRIVATE Opus::opus webrtc_apm Threads::Threads)
     if(MSVC)
         target_compile_options(vc_start_failure_test PRIVATE /utf-8)
+        target_link_libraries(vc_start_failure_test PRIVATE winmm.lib)
     endif()
     add_test(NAME start_failure COMMAND vc_start_failure_test)
 
@@ -342,6 +344,9 @@ if(WEBRTCVOICE_BUILD_TESTS)
     target_include_directories(vc_callback_selfstop_test PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(vc_callback_selfstop_test PRIVATE Threads::Threads)
+    if(MSVC)
+        target_compile_options(vc_callback_selfstop_test PRIVATE /utf-8)
+    endif()
     add_test(NAME callback_selfstop COMMAND vc_callback_selfstop_test)
 
     # 抖动缓冲重排/去重/预缓冲/丢包跳过（审计 P1-1，纯软件无设备依赖）

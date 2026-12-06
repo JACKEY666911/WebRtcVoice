@@ -14,6 +14,11 @@
 #include <cstring>
 #include <random>
 
+#if defined(_WIN32)
+#include <windows.h>
+#include <mmsystem.h>
+#endif
+
 namespace vc {
 namespace {
 
@@ -156,6 +161,11 @@ void MediaPipeline::Stop() {
 void MediaPipeline::WorkerLoop() {
     using Clock = std::chrono::steady_clock;
     constexpr auto kPlayoutInterval = std::chrono::milliseconds(10);
+#if defined(_WIN32)
+    /* Windows 默认定时器精度约 15.6ms：1~2ms 的 sleep_for 实际会睡 15ms，
+     * 泵帧会跌破 100 帧/秒（实测 2s 仅 130 帧）。音频线程需要 1ms 精度。 */
+    timeBeginPeriod(1);
+#endif
     /* 播放节拍必须跟随单调时钟：设备按 100 帧/秒消费，泵帧也必须同速。
      * 若按循环速度泵帧（有采集帧时不 sleep），会以 2~3 倍速灌入渲染队列，
      * 造成 ~640ms 固定延迟、丢帧，并使 AEC 参考信号错位。 */
@@ -212,6 +222,9 @@ void MediaPipeline::WorkerLoop() {
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
     }
+#if defined(_WIN32)
+    timeEndPeriod(1);
+#endif
 }
 
 void MediaPipeline::SendFramePair(const int16_t* /*unused*/) {

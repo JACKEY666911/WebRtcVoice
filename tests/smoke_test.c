@@ -109,6 +109,15 @@ int main(void) {
     cb.user_data = (void*)"A";
     if (vc_engine_init(a, &cb) != VC_OK) FAIL("vc_engine_init(A)");
 
+    /* 无音频设备时媒体严格启动必然失败：先探测，纯软件链路测试按 SKIP 处理，
+     * 与 device/selftest 的既有口径保持一致。 */
+    if (vc_start_selftest(a, 1, 1) == VC_ERR_MEDIA_DEVICE_OPEN) {
+        printf("smoke: SKIP (no audio device)\n");
+        vc_engine_destroy(a);
+        return 0;
+    }
+    vc_stop_selftest(a);
+
     VCSignaling sig_a;
     memset(&sig_a, 0, sizeof(sig_a));
     sig_a.send_offer = SigA_SendOffer;
@@ -153,6 +162,15 @@ int main(void) {
     /* 被叫接听：ringing -> connecting */
     rc = vc_answer(b, call_b);
     printf("  answer(B)     -> %s\n", vc_error_string(rc));
+    if (rc == VC_ERR_MEDIA_DEVICE_OPEN) {
+        /* 无音频设备时媒体严格启动必然失败；纯软件链路测试按 SKIP 处理，
+         * 与 device/selftest 的既有口径保持一致。 */
+        printf("smoke: SKIP media-dependent flow (no audio device)\n");
+        vc_hangup(a, call_a, 0);
+        vc_engine_destroy(b);
+        vc_engine_destroy(a);
+        return 0;
+    }
     if (rc != VC_OK) FAIL("answer(B)");
 
     /* 主叫收到 answer：calling -> connecting */

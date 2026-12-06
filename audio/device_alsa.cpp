@@ -2,7 +2,8 @@
 //
 //   - snd_pcm 打开采集/播放，严格 48kHz、S16_LE、10ms 周期；
 //     设备仅支持立体声时自动打开 2 声道，并在读写时做单声道<->立体声转换；
-//     设备不支持 48kHz 时明确失败（避免变调），而非静默变速；
+//     兜底链：default（严格 48k）→ plug:default（ALSA 插件重采样）→ plughw:<card>,0；
+//     全部失败才明确报错（避免静默变速）；
 //   - 采集线程以 AudioCaptureCallback 上抛 10ms 帧（无锁、无分配）；
 //   - 播放线程消费 PushRenderFrame 的无锁队列，欠载补静音；
 //   - 设备错误（拔出/占用）经事件回调上报 VC_DEV_*，
@@ -17,6 +18,7 @@
 #include <alsa/asoundlib.h>
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <thread>
 
@@ -26,17 +28,14 @@ namespace {
 constexpr int kFrames = AudioFrame::kSamplesPerFrame; /* 480 采样 = 10ms */
 constexpr int kPeriods = 4;                           /* 缓冲 40ms */
 
-/* out_channels 返回实际打开的声道数（1 或 2） */
-snd_pcm_t* OpenPcm(snd_pcm_stream_t stream, int* out_channels) {
+/* 打开一个具体 PCM：先试单声道，再试立体声；请求严格 48000 并复核实际速率。
+ * 成功返回句柄并写回声道数；失败返回 nullptr（由调用方汇总日志）。 */
+snd_pcm_t* TryOpenPcm(const char* dev, snd_pcm_stream_t stream, int* out_channels) {
     const unsigned int wanted[2] = {static_cast<unsigned int>(AudioFrame::kChannels), 2};
     for (int ci = 0; ci < 2; ++ci) {
         snd_pcm_t* handle = nullptr;
-        int err = snd_pcm_open(&handle, "default", stream, 0);
-        if (err < 0) {
-            VC_LOGE("snd_pcm_open(%s) failed: %s",
-                    stream == SND_PCM_STREAM_CAPTURE ? "capture" : "playback",
-                    snd_strerror(err));
-            return nullptr;
+        if (snd_pcm_open(&handle, dev, stream, 0) < 0) {
+            return nullptr; /* 设备名不可用，换声道没有意义 */
         }
 
         snd_pcm_hw_params_t* hw = nullptr;
@@ -57,11 +56,7 @@ snd_pcm_t* OpenPcm(snd_pcm_stream_t stream, int* out_channels) {
         if (ok) {
             unsigned int actual_rate = 0;
             snd_pcm_hw_params_get_rate(hw, &actual_rate, nullptr);
-            if (actual_rate != AudioFrame::kSampleRate) {
-                VC_LOGE("ALSA rate mismatch: got %u, require %u", actual_rate,
-                        static_cast<unsigned int>(AudioFrame::kSampleRate));
-                ok = false;
-            }
+            ok = actual_rate == AudioFrame::kSampleRate;
         }
         if (!ok) {
             snd_pcm_close(handle);
@@ -85,7 +80,35 @@ snd_pcm_t* OpenPcm(snd_pcm_stream_t stream, int* out_channels) {
         }
         return handle;
     }
-    VC_LOGE("ALSA hw params rejected (tried mono/stereo @48kHz)");
+    return nullptr;
+}
+
+/* 兜底链：default（严格 48k）→ plug:default（插件重采样）→ 枚举声卡 plughw:<card>,0 */
+snd_pcm_t* OpenPcm(snd_pcm_stream_t stream, int* out_channels) {
+    const char* flow = stream == SND_PCM_STREAM_CAPTURE ? "capture" : "playback";
+
+    if (snd_pcm_t* h = TryOpenPcm("default", stream, out_channels)) {
+        VC_LOGI("ALSA %s opened: default @48000", flow);
+        return h;
+    }
+
+    VC_LOGW("ALSA %s: default @48000 unavailable, trying plug:default", flow);
+    if (snd_pcm_t* h = TryOpenPcm("plug:default", stream, out_channels)) {
+        VC_LOGI("ALSA %s opened: plug:default (plugin resampling)", flow);
+        return h;
+    }
+
+    int card = -1;
+    while (snd_card_next(&card) == 0 && card >= 0) {
+        char dev[32];
+        std::snprintf(dev, sizeof(dev), "plughw:%d,0", card);
+        if (snd_pcm_t* h = TryOpenPcm(dev, stream, out_channels)) {
+            VC_LOGI("ALSA %s opened: %s (plugin resampling)", flow, dev);
+            return h;
+        }
+    }
+
+    VC_LOGE("ALSA %s: no usable device (tried default, plug:default, plughw:*)", flow);
     return nullptr;
 }
 

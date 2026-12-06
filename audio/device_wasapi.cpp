@@ -5,7 +5,9 @@
 //     非 48kHz 端点直接失败并上报）；
 //   - 采集线程以 AudioCaptureCallback 上抛帧（音频线程，无锁、无分配）；
 //   - 播放消费 PushRenderFrame 的无锁队列，欠载补静音；
-//   - IMMNotificationClient 监听默认设备切换/拔出，上报 VC_DEV_* 事件。
+//   - 使用 eCommunications 角色选取通信默认设备；
+//     IMMNotificationClient 监听默认设备切换/拔出，标记恢复位后由 worker 线程
+//     停止旧线程、重开当前默认端点（恢复与音频线程各自初始化 MTA COM）。
 //
 // 注意：本文件仅在 Windows 构建；Linux 侧可用 mingw 做语法检查。
 #include "audio/audio_device.h"
@@ -70,14 +72,26 @@ void ConvertFromMono16(const int16_t* src, BYTE* dst, UINT32 frames, const WAVEF
 
 namespace {
 
+/* MTA 初始化守卫：设备恢复在 worker 线程、端点对象在音频线程使用，
+ * 两个线程都必须自行初始化 COM，不能复用创建枚举器线程的套间状态。 */
+struct CoInitGuard {
+    CoInitGuard() : hr(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) {}
+    ~CoInitGuard() {
+        if (SUCCEEDED(hr)) {
+            CoUninitialize();
+        }
+    }
+    HRESULT hr;
+};
+
 class WasapiDevice : public AudioDevice, public IMMNotificationClient {
 public:
     WasapiDevice() = default;
     ~WasapiDevice() override { Stop(); }
 
     void SetEventCallback(AudioDeviceEventCallback cb, void* ud) override {
-        event_cb_ = cb;
-        event_ud_ = ud;
+        event_ud_.store(ud, std::memory_order_release);
+        event_cb_.store(cb, std::memory_order_release);
     }
 
     int InitCapture() override {
@@ -99,6 +113,7 @@ public:
         if (FAILED(cap_client_->Start())) {
             return VC_ERR_MEDIA_DEVICE_OPEN;
         }
+        cap_stop_.store(false, std::memory_order_relaxed);
         running_.store(true);
         cap_thread_ = std::thread([this] { CaptureLoop(); });
         VC_LOGI("WASAPI capture started");
@@ -112,6 +127,7 @@ public:
         if (FAILED(play_client_->Start())) {
             return VC_ERR_MEDIA_DEVICE_OPEN;
         }
+        play_stop_.store(false, std::memory_order_relaxed);
         running_.store(true);
         play_thread_ = std::thread([this] { RenderLoop(); });
         VC_LOGI("WASAPI render started");
@@ -120,22 +136,24 @@ public:
 
     void PushRenderFrame(const AudioFrame& frame) override { render_queue_.TryPush(frame); }
 
-    /* 热插拔恢复：设备拔出后重开端点并重启线程（worker 线程调用） */
+    /* 热插拔/默认设备切换恢复：worker 线程调用。
+     * 先让旧音频线程退出（cap_stop_），再在当前线程初始化 MTA COM 后重开端点。 */
     int RecoverCapture() override {
         if (!cap_dead_.load()) {
             return VC_OK;
         }
+        CoInitGuard co;
+        cap_stop_.store(true, std::memory_order_relaxed);
         if (cap_thread_.joinable()) {
             cap_thread_.join();
         }
+        cap_stop_.store(false, std::memory_order_relaxed);
         ReleaseCaptureEndpoint();
-        cap_dead_.store(false);
-        if (InitCapture() != VC_OK) {
+        if (InitCapture() != VC_OK || FAILED(cap_client_->Start())) {
+            cap_dead_.store(true, std::memory_order_relaxed); /* 保持待恢复，稍后重试 */
             return VC_ERR_MEDIA_DEVICE_OPEN;
         }
-        if (FAILED(cap_client_->Start())) {
-            return VC_ERR_MEDIA_DEVICE_OPEN;
-        }
+        cap_dead_.store(false, std::memory_order_relaxed);
         cap_thread_ = std::thread([this] { CaptureLoop(); });
         VC_LOGI("WASAPI capture recovered");
         return VC_OK;
@@ -145,17 +163,18 @@ public:
         if (!play_dead_.load()) {
             return VC_OK;
         }
+        CoInitGuard co;
+        play_stop_.store(true, std::memory_order_relaxed);
         if (play_thread_.joinable()) {
             play_thread_.join();
         }
+        play_stop_.store(false, std::memory_order_relaxed);
         ReleaseRenderEndpoint();
-        play_dead_.store(false);
-        if (InitRender() != VC_OK) {
+        if (InitRender() != VC_OK || FAILED(play_client_->Start())) {
+            play_dead_.store(true, std::memory_order_relaxed); /* 保持待恢复，稍后重试 */
             return VC_ERR_MEDIA_DEVICE_OPEN;
         }
-        if (FAILED(play_client_->Start())) {
-            return VC_ERR_MEDIA_DEVICE_OPEN;
-        }
+        play_dead_.store(false, std::memory_order_relaxed);
         play_thread_ = std::thread([this] { RenderLoop(); });
         VC_LOGI("WASAPI render recovered");
         return VC_OK;
@@ -199,16 +218,21 @@ public:
     ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
     ULONG STDMETHODCALLTYPE Release() override { return 1; }
 
-    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow, ERole, LPCWSTR) override {
-        if (event_cb_) {
-            event_cb_(VC_DEV_SWITCHED, event_ud_);
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role,
+                                                     LPCWSTR) override {
+        if (role == eCommunications) {
+            /* 只跟随通信默认设备；标记待恢复，worker 线程会停旧流并重开新默认端点 */
+            if (flow == eCapture) {
+                cap_dead_.store(true, std::memory_order_relaxed);
+            } else if (flow == eRender) {
+                play_dead_.store(true, std::memory_order_relaxed);
+            }
+            NotifyEvent(VC_DEV_SWITCHED);
         }
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override {
-        if (event_cb_) {
-            event_cb_(VC_DEV_CAPTURE_LOST, event_ud_);
-        }
+        NotifyEvent(VC_DEV_CAPTURE_LOST);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
@@ -218,6 +242,14 @@ public:
     }
 
 private:
+    /* 事件回调为控制线程写、设备/COM 线程读，使用原子指针避免数据竞争 */
+    void NotifyEvent(int event) {
+        auto cb = event_cb_.load(std::memory_order_acquire);
+        if (cb != nullptr) {
+            cb(event, event_ud_.load(std::memory_order_acquire));
+        }
+    }
+
     template <typename T>
     static void ReleaseIf(T*& p) {
         if (p != nullptr) {
@@ -282,7 +314,9 @@ private:
         }
 
         IMMDevice* device = nullptr;
-        if (FAILED(enumerator_->GetDefaultAudioEndpoint(flow, eConsole, &device))) {
+        if (FAILED(enumerator_->GetDefaultAudioEndpoint(flow, eCommunications, &device))) {
+            VC_LOGE("WASAPI GetDefaultAudioEndpoint(%s, eCommunications) failed",
+                    flow == eCapture ? "capture" : "render");
             return VC_ERR_MEDIA_DEVICE_OPEN;
         }
         IAudioClient* ac = nullptr;
@@ -355,27 +389,38 @@ private:
                                               ->Format.cbSize
                                         : use->cbSize);
         auto* saved = static_cast<WAVEFORMATEX*>(CoTaskMemAlloc(fmt_size));
-        if (saved != nullptr) {
-            std::memcpy(saved, use, fmt_size);
+        if (saved == nullptr) {
+            if (use_owned) {
+                CoTaskMemFree(use);
+            }
+            ac->Release();
+            return VC_ERR_NO_MEMORY;
         }
+        std::memcpy(saved, use, fmt_size);
         if (use_owned) {
             CoTaskMemFree(use);
         }
-        *fmt = saved;
-        ac->GetBufferSize(buf_frames);
 
         void* c2 = nullptr;
         if (flow == eCapture) {
             if (FAILED(ac->GetService(__uuidof(IAudioCaptureClient), &c2))) {
+                CoTaskMemFree(saved);
                 ac->Release();
                 return VC_ERR_MEDIA_DEVICE_OPEN;
             }
         } else {
             if (FAILED(ac->GetService(__uuidof(IAudioRenderClient), &c2))) {
+                CoTaskMemFree(saved);
                 ac->Release();
                 return VC_ERR_MEDIA_DEVICE_OPEN;
             }
         }
+        if (FAILED(ac->GetBufferSize(buf_frames)) || *buf_frames == 0) {
+            CoTaskMemFree(saved);
+            ac->Release();
+            return VC_ERR_MEDIA_DEVICE_OPEN;
+        }
+        *fmt = saved;
         *client = ac;
         *client2 = c2;
         return VC_OK;
@@ -383,6 +428,7 @@ private:
 
     /* 音频线程：无锁、无分配、禁止日志 */
     void CaptureLoop() {
+        CoInitGuard co; /* 音频线程自行初始化 MTA COM，不依赖创建端点的线程 */
         auto* cc = static_cast<IAudioCaptureClient*>(cap_client2_);
         if (cc == nullptr || cap_format_ == nullptr) {
             return;
@@ -394,43 +440,47 @@ private:
         int carry = 0;
         int consecutive_fail = 0;
 
-        while (running_.load(std::memory_order_relaxed)) {
+        while (running_.load(std::memory_order_relaxed) &&
+               !cap_stop_.load(std::memory_order_relaxed)) {
             Sleep(5);
             UINT32 packets = 0;
             if (FAILED(cc->GetNextPacketSize(&packets))) {
                 /* 端点失效（拔出/默认设备切换）：连续失败即判死并上报 */
                 if (++consecutive_fail > 20) {
-                    cap_dead_.store(true);
-                    if (event_cb_) {
-                        event_cb_(VC_DEV_CAPTURE_LOST, event_ud_);
-                    }
+                    cap_dead_.store(true, std::memory_order_relaxed);
+                    NotifyEvent(VC_DEV_CAPTURE_LOST);
                     return;
                 }
                 continue;
             }
             consecutive_fail = 0;
-            while (packets > 0) {
+            while (packets > 0 && running_.load(std::memory_order_relaxed) &&
+                   !cap_stop_.load(std::memory_order_relaxed)) {
                 BYTE* data = nullptr;
                 UINT32 frames = 0;
                 DWORD flags = 0;
                 if (FAILED(cc->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) {
                     break;
                 }
-                if (frames > 0 && !(flags & AUDCLNT_BUFFERFLAGS_SILENT)) {
+                if (frames > 0) {
+                    /* SILENT 帧也必须按真实时长补零，否则采集时间轴被压缩 */
+                    const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
                     for (UINT32 i = 0; i < frames; i++) {
-                        const BYTE* fp = data + static_cast<size_t>(i) * bytes_per_frame;
                         float acc = 0.0f;
-                        for (int c = 0; c < ch; c++) {
-                            if (flt) {
-                                acc += reinterpret_cast<const float*>(fp)[c];
-                            } else {
-                                acc += static_cast<float>(
-                                           reinterpret_cast<const int16_t*>(fp)[c]) /
-                                       32768.0f;
+                        if (!silent) {
+                            const BYTE* fp = data + static_cast<size_t>(i) * bytes_per_frame;
+                            for (int c = 0; c < ch; c++) {
+                                if (flt) {
+                                    acc += reinterpret_cast<const float*>(fp)[c];
+                                } else {
+                                    acc += static_cast<float>(
+                                               reinterpret_cast<const int16_t*>(fp)[c]) /
+                                           32768.0f;
+                                }
                             }
+                            acc /= ch;
                         }
-                        frame_buf_[carry++] =
-                            static_cast<int16_t>(acc / ch * 32767.0f);
+                        frame_buf_[carry++] = static_cast<int16_t>(acc * 32767.0f);
                         if (carry == kFrames) {
                             AudioFrame f;
                             std::memcpy(f.data, frame_buf_, sizeof(f.data));
@@ -450,6 +500,7 @@ private:
     }
 
     void RenderLoop() {
+        CoInitGuard co; /* 音频线程自行初始化 MTA COM */
         auto* rc = static_cast<IAudioRenderClient*>(play_client2_);
         if (rc == nullptr || play_format_ == nullptr) {
             return;
@@ -457,16 +508,15 @@ private:
         const UINT32 buf = play_buf_frames_;
         int consecutive_fail = 0;
 
-        while (running_.load(std::memory_order_relaxed)) {
+        while (running_.load(std::memory_order_relaxed) &&
+               !play_stop_.load(std::memory_order_relaxed)) {
             Sleep(5);
             UINT32 padding = 0;
             /* GetCurrentPadding 是 IAudioClient 的方法，不在 IAudioRenderClient 上 */
             if (FAILED(play_client_->GetCurrentPadding(&padding))) {
                 if (++consecutive_fail > 20) {
-                    play_dead_.store(true);
-                    if (event_cb_) {
-                        event_cb_(VC_DEV_RENDER_LOST, event_ud_);
-                    }
+                    play_dead_.store(true, std::memory_order_relaxed);
+                    NotifyEvent(VC_DEV_RENDER_LOST);
                     return;
                 }
                 continue;
@@ -474,7 +524,8 @@ private:
             consecutive_fail = 0;
             UINT32 available = buf > padding ? buf - padding : 0;
             while (available >= static_cast<UINT32>(kFrames) &&
-                   running_.load(std::memory_order_relaxed)) {
+                   running_.load(std::memory_order_relaxed) &&
+                   !play_stop_.load(std::memory_order_relaxed)) {
                 AudioFrame f;
                 if (!render_queue_.TryPop(f)) {
                     std::memset(f.data, 0, sizeof(f.data)); /* 欠载补静音 */
@@ -509,11 +560,13 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> cap_dead_{false};
     std::atomic<bool> play_dead_{false};
+    std::atomic<bool> cap_stop_{false};  /* 恢复/切换前要求旧采集线程退出 */
+    std::atomic<bool> play_stop_{false}; /* 恢复/切换前要求旧播放线程退出 */
 
     AudioCaptureCallback cap_cb_ = nullptr;
     void* cap_ud_ = nullptr;
-    AudioDeviceEventCallback event_cb_ = nullptr;
-    void* event_ud_ = nullptr;
+    std::atomic<AudioDeviceEventCallback> event_cb_{nullptr};
+    std::atomic<void*> event_ud_{nullptr};
 
     SpscQueue<AudioFrame> render_queue_{64};
 

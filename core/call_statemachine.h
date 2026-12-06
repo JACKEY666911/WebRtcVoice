@@ -37,6 +37,9 @@ public:
 
     void SetStateChangedCallback(StateChangedCallback cb) { on_changed_ = std::move(cb); }
 
+    /* 强制回到 idle 且不派发回调：仅用于引擎销毁/重新初始化时清理残留状态 */
+    void ResetToIdle() { state_ = VC_STATE_IDLE; }
+
 private:
     VCCallState state_ = VC_STATE_IDLE;
     StateChangedCallback on_changed_;

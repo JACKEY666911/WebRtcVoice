@@ -14,10 +14,12 @@ class Logger {
 public:
     static Logger& Instance();
 
+    /* 以下配置均为进程级全局（Logger 单例），与引擎句柄无关：
+     * 多引擎共享同一日志级别/回调/文件。 */
     void SetLevel(int level); /* VCLogLevel */
     int  Level() const;
-    void SetCallback(VCLogCallback cb, void* ud);
-    int  SetFile(const char* path); /* NULL/空串表示关闭落盘 */
+    void SetCallback(VCLogCallback cb, void* ud); /* 回调在锁外调用，可安全再写日志（防重入） */
+    int  SetFile(const char* path); /* NULL/空串表示关闭落盘；文件存活到进程退出或再次 SetFile */
     void Write(int level, const char* fmt, ...);
 
 private:

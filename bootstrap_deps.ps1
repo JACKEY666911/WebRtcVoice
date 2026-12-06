@@ -1,4 +1,4 @@
-﻿﻿# bootstrap_deps.ps1 —— Windows 依赖引导脚本（libdatachannel / APM / Opus / OpenSSL）
+﻿# bootstrap_deps.ps1 —— Windows 依赖引导脚本（libdatachannel / APM / Opus / OpenSSL）
 #
 # 用法（在源码树根目录）：
 #   powershell -ExecutionPolicy Bypass -File bootstrap_deps.ps1 [-Step all|apm|opus|openssl|ldc|main]
@@ -29,7 +29,7 @@ $Cache = if ($env:WEBRTCVOICE_DEPS_CACHE) { $env:WEBRTCVOICE_DEPS_CACHE } `
          else { Join-Path $env:LOCALAPPDATA 'libwebrtc-deps' }
 New-Item -ItemType Directory -Force -Path $TP, $Build | Out-Null
 if (-not (Test-Path $LockFile)) { throw "缺少 $LockFile" }
-$Lock = Get-Content $LockFile -Raw | ConvertFrom-Json
+$Lock = Get-Content $LockFile -Raw -Encoding UTF8 | ConvertFrom-Json
 
 function Log($m) { Write-Host "[bootstrap] $m" -ForegroundColor Cyan }
 function Have($rel) { Test-Path (Join-Path $TP $rel) }
@@ -124,7 +124,8 @@ function Step-APM {
     Run-Cmd "ninja -C build-win"
     Run-Cmd "meson install -C build-win --destdir apm-staging --no-rebuild"
     Pop-Location
-    $st = Join-Path $dir 'apm-staging'
+    $st = Join-Path $dir 'build-win\apm-staging'
+    if (-not (Test-Path $st)) { $st = Join-Path $dir 'apm-staging' }
     $dst = Join-Path $TP 'webrtc_apm'
     New-Item -ItemType Directory -Force -Path "$dst\lib\absl", "$dst\include" | Out-Null
     # 主库（meson 产物名为 .a，实为 MSVC COFF，改 .lib 供 CMake 识别）
@@ -134,9 +135,14 @@ function Step-APM {
         $libName = ($_.BaseName -replace '^lib', '') + '.lib'
         Copy-Item $_.FullName (Join-Path "$dst\lib\absl" $libName) -Force
     }
+    # meson 1.x 会在 destdir 下重建 prefix 目录，动态定位以兼容不同 prefix
+    $stageDir = Get-ChildItem $st -Recurse -Directory -Filter 'webrtc-audio-processing-2' -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+    if (-not $stageDir) { throw '找不到 APM 安装头文件目录（apm-staging）' }
+    $incDir = $stageDir.Parent.FullName
     if (Test-Path "$dst\include\webrtc-audio-processing-2") { Remove-Item "$dst\include\webrtc-audio-processing-2" -Recurse -Force }
-    Copy-Item "$st\include\webrtc-audio-processing-2" "$dst\include\" -Recurse
-    Copy-Item "$st\include\absl" "$dst\include\webrtc-audio-processing-2\absl" -Recurse
+    Copy-Item $stageDir.FullName "$dst\include\" -Recurse
+    if (Test-Path "$incDir\absl") { Copy-Item "$incDir\absl" "$dst\include\webrtc-audio-processing-2\absl" -Recurse }
     Log 'APM 完成 -> third_party/webrtc_apm/'
 }
 

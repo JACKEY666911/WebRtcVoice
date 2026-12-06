@@ -48,11 +48,16 @@ int Logger::SetFile(const char* path) {
 }
 
 void Logger::Write(int level, const char* fmt, ...) {
+    VCLogCallback cb = nullptr;
+    void* cb_ud = nullptr;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (level < level_) {
             return;
         }
+        /* 锁内只做快照：用户回调必须在锁外执行（审计 P2-2） */
+        cb = cb_;
+        cb_ud = cb_ud_;
     }
 
     char body[1024];
@@ -68,10 +73,18 @@ void Logger::Write(int level, const char* fmt, ...) {
     char line[1200];
     std::snprintf(line, sizeof(line), "[WebRtcVoice][%s] %s", name, body);
 
-    std::lock_guard<std::mutex> lk(mu_);
-    if (cb_ != nullptr) {
-        cb_(level, line, cb_ud_);
+    if (cb != nullptr) {
+        /* 防重入：回调内再写日志时跳过回调，避免无限递归 */
+        static thread_local bool in_callback = false;
+        if (!in_callback) {
+            in_callback = true;
+            cb(level, line, cb_ud);
+            in_callback = false;
+        }
     }
+
+    /* 文件写入在锁内完成，避免与 SetFile 的 fclose 竞态；此处不调用用户代码 */
+    std::lock_guard<std::mutex> lk(mu_);
     if (file_ != nullptr) {
         std::fprintf(file_, "%s\n", line);
         std::fflush(file_);

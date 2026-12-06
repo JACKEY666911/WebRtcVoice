@@ -1,6 +1,8 @@
 // Linux 音频设备层（ALSA）
 //
-//   - snd_pcm 打开采集/播放，48kHz / 单声道 / S16_LE，10ms 周期；
+//   - snd_pcm 打开采集/播放，严格 48kHz、S16_LE、10ms 周期；
+//     设备仅支持立体声时自动打开 2 声道，并在读写时做单声道<->立体声转换；
+//     设备不支持 48kHz 时明确失败（避免变调），而非静默变速；
 //   - 采集线程以 AudioCaptureCallback 上抛 10ms 帧（无锁、无分配）；
 //   - 播放线程消费 PushRenderFrame 的无锁队列，欠载补静音；
 //   - 设备错误（拔出/占用）经事件回调上报 VC_DEV_*，
@@ -22,51 +24,69 @@ namespace vc {
 namespace {
 
 constexpr int kFrames = AudioFrame::kSamplesPerFrame; /* 480 采样 = 10ms */
-constexpr int kPeriods = 8;                           /* 缓冲 80ms */
+constexpr int kPeriods = 4;                           /* 缓冲 40ms */
 
-snd_pcm_t* OpenPcm(snd_pcm_stream_t stream) {
-    snd_pcm_t* handle = nullptr;
-    int err = snd_pcm_open(&handle, "default", stream, 0);
-    if (err < 0) {
-        VC_LOGE("snd_pcm_open(%s) failed: %s",
-                stream == SND_PCM_STREAM_CAPTURE ? "capture" : "playback",
-                snd_strerror(err));
-        return nullptr;
+/* out_channels 返回实际打开的声道数（1 或 2） */
+snd_pcm_t* OpenPcm(snd_pcm_stream_t stream, int* out_channels) {
+    const unsigned int wanted[2] = {static_cast<unsigned int>(AudioFrame::kChannels), 2};
+    for (int ci = 0; ci < 2; ++ci) {
+        snd_pcm_t* handle = nullptr;
+        int err = snd_pcm_open(&handle, "default", stream, 0);
+        if (err < 0) {
+            VC_LOGE("snd_pcm_open(%s) failed: %s",
+                    stream == SND_PCM_STREAM_CAPTURE ? "capture" : "playback",
+                    snd_strerror(err));
+            return nullptr;
+        }
+
+        snd_pcm_hw_params_t* hw = nullptr;
+        snd_pcm_hw_params_alloca(&hw);
+        snd_pcm_hw_params_any(handle, hw);
+        unsigned int rate = AudioFrame::kSampleRate;
+        snd_pcm_uframes_t period = kFrames;
+        snd_pcm_uframes_t buffer = kFrames * kPeriods;
+        bool ok =
+            snd_pcm_hw_params_set_access(handle, hw, SND_PCM_ACCESS_RW_INTERLEAVED) == 0 &&
+            snd_pcm_hw_params_set_format(handle, hw, SND_PCM_FORMAT_S16_LE) == 0 &&
+            snd_pcm_hw_params_set_channels(handle, hw, wanted[ci]) == 0 &&
+            /* 严格 48000：不接受设备自行改速率，否则采集/播放会变调、时间轴错位 */
+            snd_pcm_hw_params_set_rate(handle, hw, rate, 0) == 0 &&
+            snd_pcm_hw_params_set_period_size_near(handle, hw, &period, nullptr) == 0 &&
+            snd_pcm_hw_params_set_buffer_size_near(handle, hw, &buffer) == 0 &&
+            snd_pcm_hw_params(handle, hw) == 0;
+        if (ok) {
+            unsigned int actual_rate = 0;
+            snd_pcm_hw_params_get_rate(hw, &actual_rate, nullptr);
+            if (actual_rate != AudioFrame::kSampleRate) {
+                VC_LOGE("ALSA rate mismatch: got %u, require %u", actual_rate,
+                        static_cast<unsigned int>(AudioFrame::kSampleRate));
+                ok = false;
+            }
+        }
+        if (!ok) {
+            snd_pcm_close(handle);
+            continue; /* 单声道被拒时再试立体声 */
+        }
+
+        snd_pcm_sw_params_t* sw = nullptr;
+        snd_pcm_sw_params_alloca(&sw);
+        snd_pcm_sw_params_current(handle, sw);
+        snd_pcm_sw_params_set_start_threshold(handle, sw, period);
+        snd_pcm_sw_params_set_avail_min(handle, sw, period);
+        snd_pcm_sw_params(handle, sw);
+
+        if (snd_pcm_prepare(handle) < 0) {
+            VC_LOGE("ALSA prepare failed");
+            snd_pcm_close(handle);
+            continue;
+        }
+        if (out_channels != nullptr) {
+            *out_channels = static_cast<int>(wanted[ci]);
+        }
+        return handle;
     }
-
-    snd_pcm_hw_params_t* hw = nullptr;
-    snd_pcm_hw_params_alloca(&hw);
-    snd_pcm_hw_params_any(handle, hw);
-    unsigned int rate = AudioFrame::kSampleRate;
-    snd_pcm_uframes_t period = kFrames;
-    snd_pcm_uframes_t buffer = kFrames * kPeriods;
-    bool ok =
-        snd_pcm_hw_params_set_access(handle, hw, SND_PCM_ACCESS_RW_INTERLEAVED) == 0 &&
-        snd_pcm_hw_params_set_format(handle, hw, SND_PCM_FORMAT_S16_LE) == 0 &&
-        snd_pcm_hw_params_set_channels(handle, hw, AudioFrame::kChannels) == 0 &&
-        snd_pcm_hw_params_set_rate_near(handle, hw, &rate, nullptr) == 0 &&
-        snd_pcm_hw_params_set_period_size_near(handle, hw, &period, nullptr) == 0 &&
-        snd_pcm_hw_params_set_buffer_size_near(handle, hw, &buffer) == 0 &&
-        snd_pcm_hw_params(handle, hw) == 0;
-    if (!ok) {
-        VC_LOGE("ALSA hw params rejected");
-        snd_pcm_close(handle);
-        return nullptr;
-    }
-
-    snd_pcm_sw_params_t* sw = nullptr;
-    snd_pcm_sw_params_alloca(&sw);
-    snd_pcm_sw_params_current(handle, sw);
-    snd_pcm_sw_params_set_start_threshold(handle, sw, period);
-    snd_pcm_sw_params_set_avail_min(handle, sw, period);
-    snd_pcm_sw_params(handle, sw);
-
-    if (snd_pcm_prepare(handle) < 0) {
-        VC_LOGE("ALSA prepare failed");
-        snd_pcm_close(handle);
-        return nullptr;
-    }
-    return handle;
+    VC_LOGE("ALSA hw params rejected (tried mono/stereo @48kHz)");
+    return nullptr;
 }
 
 } // namespace
@@ -87,7 +107,7 @@ public:
         if (cap_) {
             return VC_OK;
         }
-        cap_ = OpenPcm(SND_PCM_STREAM_CAPTURE);
+        cap_ = OpenPcm(SND_PCM_STREAM_CAPTURE, &cap_channels_);
         return cap_ != nullptr ? VC_OK : VC_ERR_MEDIA_DEVICE_OPEN;
     }
 
@@ -95,7 +115,7 @@ public:
         if (play_) {
             return VC_OK;
         }
-        play_ = OpenPcm(SND_PCM_STREAM_PLAYBACK);
+        play_ = OpenPcm(SND_PCM_STREAM_PLAYBACK, &play_channels_);
         return play_ != nullptr ? VC_OK : VC_ERR_MEDIA_DEVICE_OPEN;
     }
 
@@ -137,10 +157,11 @@ public:
             snd_pcm_close(cap_);
             cap_ = nullptr;
         }
-        cap_dead_.store(false);
         if (InitCapture() != VC_OK) {
+            cap_dead_.store(true); /* 保持待恢复，稍后重试 */
             return VC_ERR_MEDIA_DEVICE_OPEN;
         }
+        cap_dead_.store(false);
         snd_pcm_prepare(cap_);
         cap_thread_ = std::thread([this] { CaptureLoop(); });
         VC_LOGI("ALSA capture recovered");
@@ -158,10 +179,11 @@ public:
             snd_pcm_close(play_);
             play_ = nullptr;
         }
-        play_dead_.store(false);
         if (InitRender() != VC_OK) {
+            play_dead_.store(true); /* 保持待恢复，稍后重试 */
             return VC_ERR_MEDIA_DEVICE_OPEN;
         }
+        play_dead_.store(false);
         snd_pcm_prepare(play_);
         play_thread_ = std::thread([this] { RenderLoop(); });
         VC_LOGI("ALSA render recovered");
@@ -194,18 +216,32 @@ private:
     /* 音频线程：无锁、无分配、禁止日志 */
     void CaptureLoop() {
         AudioFrame frame;
+        int16_t stereo[kFrames * 2];
         while (running_.load(std::memory_order_relaxed)) {
-            snd_pcm_sframes_t r = snd_pcm_readi(cap_, frame.data, kFrames);
-            if (r == -EPIPE) {
-                snd_pcm_prepare(cap_); /* overrun，恢复 */
-                continue;
-            }
-            if (r < 0) {
-                cap_dead_.store(true);
-                if (event_cb_) {
-                    event_cb_(VC_DEV_CAPTURE_LOST, event_ud_);
+            int16_t* dst = cap_channels_ == 2 ? stereo : frame.data;
+            snd_pcm_sframes_t got = 0;
+            while (got < kFrames && running_.load(std::memory_order_relaxed)) {
+                snd_pcm_sframes_t r = snd_pcm_readi(cap_, dst + got * cap_channels_, kFrames - got);
+                if (r == -EPIPE) {
+                    snd_pcm_prepare(cap_); /* overrun，恢复并重读本帧 */
+                    got = 0;
+                    continue;
                 }
-                return;
+                if (r < 0) {
+                    cap_dead_.store(true);
+                    if (event_cb_) {
+                        event_cb_(VC_DEV_CAPTURE_LOST, event_ud_);
+                    }
+                    return;
+                }
+                got += r;
+            }
+            if (cap_channels_ == 2) {
+                /* 立体声混为单声道（平均），保持下游统一 48k/单声道 */
+                for (int i = 0; i < kFrames; ++i) {
+                    frame.data[i] = static_cast<int16_t>(
+                        (static_cast<int>(stereo[2 * i]) + stereo[2 * i + 1]) / 2);
+                }
             }
             if (cap_cb_) {
                 cap_cb_(frame, cap_ud_);
@@ -215,37 +251,44 @@ private:
 
     void RenderLoop() {
         AudioFrame frame;
+        int16_t stereo[kFrames * 2];
         while (running_.load(std::memory_order_relaxed)) {
             if (!render_queue_.TryPop(frame)) {
                 std::memset(frame.data, 0, sizeof(frame.data)); /* 欠载补静音 */
             }
-            snd_pcm_sframes_t w = snd_pcm_writei(play_, frame.data, kFrames);
-            if (w == -EPIPE) {
-                snd_pcm_prepare(play_); /* underrun，恢复 */
-                continue;
-            }
-            if (w < 0) {
-                play_dead_.store(true);
-                if (event_cb_) {
-                    event_cb_(VC_DEV_RENDER_LOST, event_ud_);
+            const int16_t* out = frame.data;
+            const int ch = play_channels_;
+            if (ch == 2) {
+                /* 单声道复制到左右声道 */
+                for (int i = 0; i < kFrames; ++i) {
+                    stereo[2 * i] = frame.data[i];
+                    stereo[2 * i + 1] = frame.data[i];
                 }
-                return;
+                out = stereo;
             }
-            /* 部分写入：补齐剩余帧 */
-            snd_pcm_sframes_t rest = static_cast<snd_pcm_sframes_t>(kFrames) - w;
-            while (rest > 0 && running_.load(std::memory_order_relaxed)) {
-                snd_pcm_sframes_t w2 =
-                    snd_pcm_writei(play_, frame.data + (kFrames - rest), rest);
-                if (w2 <= 0) {
-                    break;
+            snd_pcm_sframes_t total = 0;
+            while (total < kFrames && running_.load(std::memory_order_relaxed)) {
+                snd_pcm_sframes_t w = snd_pcm_writei(play_, out + total * ch, kFrames - total);
+                if (w == -EPIPE) {
+                    snd_pcm_prepare(play_); /* underrun，恢复 */
+                    continue;
                 }
-                rest -= w2;
+                if (w < 0) {
+                    play_dead_.store(true);
+                    if (event_cb_) {
+                        event_cb_(VC_DEV_RENDER_LOST, event_ud_);
+                    }
+                    return;
+                }
+                total += w;
             }
         }
     }
 
     snd_pcm_t* cap_ = nullptr;
     snd_pcm_t* play_ = nullptr;
+    int cap_channels_ = AudioFrame::kChannels;   /* 实际打开的采集声道数 */
+    int play_channels_ = AudioFrame::kChannels;  /* 实际打开的播放声道数 */
     std::thread cap_thread_;
     std::thread play_thread_;
     std::atomic<bool> running_{false};

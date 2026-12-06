@@ -6,9 +6,11 @@
 #   - dist/                              交付产物（Linux so/a）
 #   - third_party/ 解包目录与二进制（ldc-install、webrtc_apm、opus-install、
 #     libdatachannel-0.25.0/、webrtc-audio-processing-v2.1/）
-#   - .git/.cache/.vscode/.trae          IDE 与版本控制残留
+#   - .cache/.vscode/.trae          IDE 与缓存残留
 #   - WebRtcVoice-*.tar.gz                 双向交付包自身
 # 保留内容：
+#   - .git                        版本历史（约 1MB），便于 Windows 侧继续开发
+#   - README.md / *.md            文档随源码保留（README、V1、开发说明、审计报告）
 #   - third_party/*.tar.gz        依赖源码包（版本锁定，Windows 侧离线重建用）：
 #       libdatachannel-0.25.0-full.tar.gz       完整源码包（已含 deps 子模块），离线首选
 #       libdatachannel-0.25.0.tar.gz            实现按 v0.25 特定行为编写，不用浮动版本
@@ -47,7 +49,6 @@ tar --exclude='./build' \
     --exclude='./third_party/opus-install' \
     --exclude='./third_party/libdatachannel-0.25.0' \
     --exclude='./third_party/webrtc-audio-processing-v2.1' \
-    --exclude='./.git' \
     --exclude='./.cache' \
     --exclude='./.vscode' \
     --exclude='./.trae' \

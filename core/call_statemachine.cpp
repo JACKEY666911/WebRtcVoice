@@ -38,6 +38,7 @@ constexpr Transition kTransitions[] = {
 
     /* 结束路径：失败（ICE/DTLS/媒体，进入 connecting 后的超时也走此事件） */
     {VC_STATE_CALLING, CallEvent::Failure, VC_STATE_CLOSED},
+    {VC_STATE_RINGING, CallEvent::Failure, VC_STATE_CLOSED}, /* 来电初始化失败（传输/SDP） */
     {VC_STATE_CONNECTING, CallEvent::Failure, VC_STATE_CLOSED},
     {VC_STATE_CONNECTED, CallEvent::Failure, VC_STATE_CLOSED},
 

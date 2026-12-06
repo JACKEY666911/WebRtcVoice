@@ -86,7 +86,7 @@ static int TestOpusRoundtrip() {
     return 0;
 }
 
-static int TestDeviceLoopback() {
+static int TestDeviceSelfTest() {
     auto dev = CreatePlatformAudioDevice();
     if (!dev) {
         printf("  device : FAIL (factory)\n");
@@ -125,7 +125,7 @@ int main() {
     printf("WebRtcVoice device test\n");
     int rc = TestOpusRoundtrip();
     if (rc == 0) {
-        rc = TestDeviceLoopback();
+        rc = TestDeviceSelfTest();
     }
     printf("device test done\n");
     return rc;

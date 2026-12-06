@@ -11,8 +11,8 @@ namespace vc {
 
 // libdatachannel 传输封装：
 //   - PeerConnection 生命周期、SDP / ICE；
-//   - RTP 音频 Track 收发；
-//   - 统计采集（RTT / 丢包 / 抖动 -> VCNetStats）。
+//   - RTP 音频 Track 收发（PT/mid 从协商结果动态获取）；
+//   - RTCP SR/RR（libdatachannel 媒体处理器）与统计采集。
 // 依赖 libdatachannel（CMake 必需，缺失 configure 报错）。
 class RtcTransport {
 public:
@@ -34,8 +34,10 @@ public:
     RtcTransport(const RtcTransport&) = delete;
     RtcTransport& operator=(const RtcTransport&) = delete;
 
-    /* 创建 PeerConnection + 音频 Track（cfg 提供 STUN/TURN，留空走 host 直连） */
-    int Create(const VCConfig& cfg, Listener* listener);
+    /* 创建 PeerConnection（cfg 提供 STUN/TURN，留空走 host 直连）。
+     * as_answerer=false：主叫，立即创建本地音频 Track 用于 offer；
+     * as_answerer=true ：被叫，Track 在 SetRemoteSdp(offer) 时按远端 mid/PT 自动创建。 */
+    int Create(const VCConfig& cfg, Listener* listener, bool as_answerer = false);
     int CreateOffer(std::string& sdp);
     int CreateAnswer(std::string& sdp);
     /* ICE restart（网络切换）：换 ICE ufrag/pwd 重新生成 offer，
@@ -49,9 +51,14 @@ public:
     void Close(); /* 幂等；返回后保证不再触发任何 Listener 回调 */
     bool IsOpen() const;
 
+    /* 协商后的 Opus PT（优先远端描述，其次本地 Track），未协商时返回默认 111 */
+    int NegotiatedPayloadType() const;
+    /* 本端 RTP SSRC（媒体管线必须复用，RTCP SR 统计依赖一致） */
+    uint32_t LocalSsrc() const;
+
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
 };
 
 } // namespace vc

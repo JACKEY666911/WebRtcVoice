@@ -19,9 +19,10 @@ namespace {
 
 /* int16 帧 RMS -> 0-9 电平 */
 int LevelOf(const int16_t* pcm, int samples) {
-    uint64_t acc = 0;
+    int64_t acc = 0;
     for (int i = 0; i < samples; i++) {
-        acc += static_cast<uint32_t>(pcm[i]) * static_cast<uint32_t>(pcm[i]);
+        const int32_t s = pcm[i]; /* 提升到有符号 64 位累加，避免依赖无符号回绕 */
+        acc += static_cast<int64_t>(s) * s;
     }
     const double rms = std::sqrt(static_cast<double>(acc) / samples);
     /* 阈值表：约 -54dBFS 起算，每档 ~6dB */
@@ -52,20 +53,38 @@ int MediaPipeline::Start(const VCConfig& cfg, RtcTransport* transport) {
     }
     transport_ = transport;
 
-    encoder_.Init(AudioFrame::kSampleRate, AudioFrame::kChannels, 24000);
-    decoder_.Init(AudioFrame::kSampleRate, AudioFrame::kChannels);
-    apm_.Init(cfg.enable_aec, cfg.enable_ns, cfg.enable_agc);
+    int rc = encoder_.Init(AudioFrame::kSampleRate, AudioFrame::kChannels, 24000);
+    if (rc != VC_OK) {
+        VC_LOGE("media pipeline: opus encoder init failed rc=%d", rc);
+        return rc;
+    }
+    rc = decoder_.Init(AudioFrame::kSampleRate, AudioFrame::kChannels);
+    if (rc != VC_OK) {
+        VC_LOGE("media pipeline: opus decoder init failed rc=%d", rc);
+        return rc;
+    }
+    /* 自检（无 transport）强制关 AEC：AEC 会把扬声器播放声从采集信号里消除 */
+    rc = apm_.Init(transport_ == nullptr ? 0 : cfg.enable_aec, cfg.enable_ns,
+                   cfg.enable_agc);
+    if (rc != VC_OK) {
+        VC_LOGE("media pipeline: APM init failed rc=%d", rc);
+        return rc;
+    }
 
-    device_ = CreatePlatformAudioDevice();
+    if (!device_) {
+        device_ = CreatePlatformAudioDevice(); /* 测试可预注入假设备 */
+    }
     if (device_) {
         device_->SetEventCallback(
             [](int event, void* ud) {
                 auto* self = static_cast<MediaPipeline*>(ud);
-                /* 设备丢失 -> 标记待恢复（worker 线程重试），再上抛事件 */
+                /* 设备丢失/默认设备切换 -> 标记待恢复（worker 线程重试），再上抛事件 */
                 if (event == VC_DEV_CAPTURE_LOST) {
                     self->recover_pending_.fetch_or(1, std::memory_order_relaxed);
                 } else if (event == VC_DEV_RENDER_LOST) {
                     self->recover_pending_.fetch_or(2, std::memory_order_relaxed);
+                } else if (event == VC_DEV_SWITCHED) {
+                    self->recover_pending_.fetch_or(3, std::memory_order_relaxed);
                 }
                 if (self->device_event_cb_) {
                     self->device_event_cb_(event);
@@ -84,10 +103,22 @@ int MediaPipeline::Start(const VCConfig& cfg, RtcTransport* transport) {
             device_active_ = true;
             VC_LOGI("media pipeline: audio device started");
         } else {
-            VC_LOGW("media pipeline: audio device unavailable, media disabled");
+            VC_LOGE("media pipeline: audio device unavailable");
             device_->Stop();
             device_active_ = false;
         }
+    }
+
+    /* 音频设备是通话与自检的硬前提：打开失败一律失败，禁止静默降级为无媒体 */
+    if (!device_active_) {
+        if (device_event_cb_) {
+            device_event_cb_(VC_DEV_UNAVAILABLE); /* 失败必须可观测 */
+        }
+        if (device_) {
+            device_->Stop();
+            device_.reset();
+        }
+        return VC_ERR_MEDIA_DEVICE_OPEN;
     }
 
     running_.store(true);
@@ -118,19 +149,33 @@ void MediaPipeline::Stop() {
     AudioFrame drop;
     while (jitter_.Pop(drop)) {
     }
+    while (selftest_queue_.TryPop(drop)) {
+    }
 }
 
 void MediaPipeline::WorkerLoop() {
-    while (running_.load(std::memory_order_relaxed)) {
-        bool did = false;
+    using Clock = std::chrono::steady_clock;
+    constexpr auto kPlayoutInterval = std::chrono::milliseconds(10);
+    /* 播放节拍必须跟随单调时钟：设备按 100 帧/秒消费，泵帧也必须同速。
+     * 若按循环速度泵帧（有采集帧时不 sleep），会以 2~3 倍速灌入渲染队列，
+     * 造成 ~640ms 固定延迟、丢帧，并使 AEC 参考信号错位。 */
+    auto next_playout = Clock::now();
 
+    while (running_.load(std::memory_order_relaxed)) {
         /* 发送方向：采集帧 -> APM -> 电平 -> 攒 20ms -> 编码 -> RTP -> 发送 */
         AudioFrame f;
         while (capture_queue_.TryPop(f)) {
-            did = true;
-            apm_.ProcessCapture(f);
+            if (apm_.ProcessCapture(f) != VC_OK &&
+                (++apm_capture_fail_ == 1 || apm_capture_fail_ % 500 == 0)) {
+                VC_LOGW("APM capture processing failed (%u times)", apm_capture_fail_);
+            }
             local_level_.store(LevelOf(f.data, AudioFrame::kSamplesPerFrame),
                                std::memory_order_relaxed);
+            if (transport_ == nullptr) {
+                /* 本地自检：采集帧直接进播放队列，不经编码/网络 */
+                selftest_queue_.TryPush(f);
+                continue;
+            }
             if (mute_.load(std::memory_order_relaxed)) {
                 continue; /* 静音：不编码不发送 */
             }
@@ -143,12 +188,29 @@ void MediaPipeline::WorkerLoop() {
 
         /* 接收方向：rx 包队列 -> 解码 -> 抖动缓冲 -> 音量 -> 设备播放 */
         DrainRx();
-        PumpPlayout();
+
+        const auto now = Clock::now();
+        if (now >= next_playout) {
+            PumpPlayout();
+            next_playout += kPlayoutInterval;
+            /* 线程被长时间挂起（如系统休眠）后重新对齐，避免一次性补泵多帧 */
+            if (now - next_playout > std::chrono::milliseconds(100)) {
+                next_playout = now + kPlayoutInterval;
+            }
+        }
         TryRecoverDevices();
 
-        if (!did) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        /* 节流：睡到下次泵帧，但每次最多 2ms，兼顾采集帧及时处理与 CPU 占用 */
+        auto wait_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           next_playout - Clock::now())
+                           .count();
+        if (wait_ms > 2) {
+            wait_ms = 2;
         }
+        if (wait_ms < 1) {
+            wait_ms = 1;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
     }
 }
 
@@ -161,16 +223,19 @@ void MediaPipeline::SendFramePair(const int16_t* /*unused*/) {
     std::memcpy(pcm20 + AudioFrame::kSamplesPerFrame, pair_[1].data, sizeof(pair_[1].data));
 
     uint8_t opus[1275];
+    const uint32_t ts = timestamp_;
+    /* 时间戳按采集节奏无条件前进：编码/发送失败也不能停，否则后续包
+     * 与真实播放时间错位，接收端抖动缓冲与 PLC 会异常 */
+    timestamp_ += AudioFrame::kSamplesPerFrame * 2; /* 20ms @48kHz */
     const int n = encoder_.Encode(pcm20, AudioFrame::kSamplesPerFrame * 2, opus, sizeof(opus));
     if (n <= 0) {
         return; /* 无 opus 或编码失败 */
     }
-    const int total = rtp_.Pack(rtp_buf_, sizeof(rtp_buf_), opus, static_cast<size_t>(n), seq_++,
-                                timestamp_, ssrc_, false);
+    const int total = rtp_.Pack(rtp_buf_, sizeof(rtp_buf_), opus, static_cast<size_t>(n), seq_++, ts,
+                                ssrc_, false);
     if (total > 0) {
         transport_->SendRtpPacket(rtp_buf_, static_cast<size_t>(total));
     }
-    timestamp_ += AudioFrame::kSamplesPerFrame * 2; /* 20ms @48kHz */
 }
 
 void MediaPipeline::OnRtpPacket(const uint8_t* data, std::size_t len) {
@@ -187,6 +252,7 @@ void MediaPipeline::OnRtpPacket(const uint8_t* data, std::size_t len) {
     RxPacket pkt;
     std::memcpy(pkt.data, payload, plen);
     pkt.len = static_cast<uint16_t>(plen);
+    pkt.seq = seq;
     rx_queue_.TryPush(pkt); /* 满则丢，抖动缓冲兜底 */
 }
 
@@ -201,6 +267,7 @@ void MediaPipeline::DrainRx() {
             continue;
         }
         int off = 0;
+        int frame_index = 0;
         while (off < n) {
             AudioFrame f;
             const int cnt = (n - off) >= AudioFrame::kSamplesPerFrame
@@ -211,7 +278,7 @@ void MediaPipeline::DrainRx() {
                 std::memset(f.data + cnt, 0,
                             (AudioFrame::kSamplesPerFrame - cnt) * sizeof(int16_t));
             }
-            jitter_.Push(f);
+            jitter_.Push(pkt.seq, frame_index++, f); /* 按 RTP 序号重排 */
             off += AudioFrame::kSamplesPerFrame;
         }
     }
@@ -222,25 +289,44 @@ void MediaPipeline::PumpPlayout() {
         return;
     }
     AudioFrame f;
-    bool got = jitter_.Pop(f);
-    if (!got) {
-        /* 欠载：PLC 丢包补偿（弱网策略），无 opus 时补静音 */
-        const int n = decoder_.DecodePlc(f.data, AudioFrame::kSamplesPerFrame);
-        if (n <= 0) {
+    bool got;
+    if (transport_ == nullptr) {
+        /* 本地自检：无数据时直接静音，不做 PLC（避免把上一帧残响拉长） */
+        got = selftest_queue_.TryPop(f);
+        if (!got) {
             std::memset(f.data, 0, sizeof(f.data));
+        }
+    } else {
+        got = jitter_.Pop(f);
+        if (!got) {
+            /* 欠载：PLC 丢包补偿（弱网策略），无 opus 时补静音 */
+            const int n = decoder_.DecodePlc(f.data, AudioFrame::kSamplesPerFrame);
+            if (n <= 0) {
+                std::memset(f.data, 0, sizeof(f.data));
+            }
         }
     }
     /* 远端电平 */
     remote_level_.store(LevelOf(f.data, AudioFrame::kSamplesPerFrame),
                         std::memory_order_relaxed);
-    /* 播放音量（0-100） */
+    /* 播放音量（0-100）：本帧内线性过渡，避免调音量时的突变咔哒声 */
     const int vol = volume_.load(std::memory_order_relaxed);
-    if (vol != 100) {
+    if (vol != applied_volume_) {
+        const int from = applied_volume_;
+        for (int i = 0; i < AudioFrame::kSamplesPerFrame; i++) {
+            const int g = from + (vol - from) * i / AudioFrame::kSamplesPerFrame;
+            f.data[i] = static_cast<int16_t>((f.data[i] * g) / 100);
+        }
+        applied_volume_ = vol;
+    } else if (vol != 100) {
         for (int i = 0; i < AudioFrame::kSamplesPerFrame; i++) {
             f.data[i] = static_cast<int16_t>((f.data[i] * vol) / 100);
         }
     }
-    apm_.ProcessRender(f); /* AEC 参考信号 */
+    if (apm_.ProcessRender(f) != VC_OK &&
+        (++apm_render_fail_ == 1 || apm_render_fail_ % 500 == 0)) {
+        VC_LOGW("APM render processing failed (%u times)", apm_render_fail_);
+    }
     device_->PushRenderFrame(f);
 }
 

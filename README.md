@@ -4,15 +4,15 @@
 
 ```
 状态：MVP 完成                 ABI：已冻结（只增不改）        构建：CMake ≥ 3.20
-Linux：ctest 4/4（GCC, Release）    Windows：ctest 4/4（VS2022/MSVC, Release）
+Linux：ctest 11/11（GCC, Release）    Windows：ctest 4/4 通过（当时；selftest/pacing/jitter/start_failure/callback_selfstop/engine_p2/rtp_header 待复验）
 ```
 
 ## 特性
 
-- **标准 WebRTC 传输**：libdatachannel v0.25.0，ICE + DTLS-SRTP + RTP（Opus，PT=111，RFC 7587）
+- **标准 WebRTC 传输**：libdatachannel v0.25.0，ICE + DTLS-SRTP + RTP（Opus，PT 按 SDP 协商，默认 111，RFC 7587）
 - **完整音频管线**：采集 → APM（AEC/NS/AGC）→ Opus 编码 → RTP 发送；接收 → 解码 → 抖动缓冲 → 音量 → 播放
 - **10ms 处理帧 / 20ms 包**：音频线程无锁、无分配、无日志（SPSC 队列与网络线程交换数据）
-- **健壮性**：呼叫/ICE 超时、断线 ICE restart、设备热插拔自动恢复（2s 重试）、信令断线指数退避重连（1s→30s）
+- **健壮性**：呼叫/ICE 超时、断线 ICE restart、设备热插拔与默认设备切换自动恢复（2s 重试）、信令断线指数退避重连（1s→30s）
 - **信令无关**：`vc_set_signaling` 注入 4 个发送回调即可工作；树内含 WebSocket 参考适配器（`signaling/signaling_adapter_ws.cpp`），可作为宿主接入的协议参考
 - **单路通话**约束，状态机严格迁移，全量错误码
 - **依赖强制、零 stub**：任一外部依赖缺失在 CMake 配置期直接报错，不存在静默降级
@@ -26,12 +26,12 @@ Linux：ctest 4/4（GCC, Release）    Windows：ctest 4/4（VS2022/MSVC, Releas
 │ core/engine        生命周期·状态机·超时·统计·回调派发  │
 │   ├─ call_statemachine   6 状态 × 11 事件迁移表      │
 │   ├─ transport/          libdatachannel PeerConnection│
-│   │    └─ rtp_packet     RFC3550 打包/解包 PT=111    │
+│   │    └─ rtp_packet     RFC3550 打包/解包（CSRC/扩展/padding，动态 PT） │
 │   ├─ audio/media_pipeline 采集→APM→Opus→RTP→发送     │
 │   │    ├─ device_alsa / device_wasapi  平台音频设备   │
 │   │    ├─ apm_wrapper   webrtc-audio-processing v2.1 │
 │   │    ├─ opus_wrapper  编解码 + PLC                 │
-│   │    └─ jitter_buffer 简单队列                     │
+│   │    └─ jitter_buffer 重排/预缓冲                  │
 │   └─ signaling/          信令注入点 + WS 参考适配器    │
 │ common/            logger · callback_thread · spsc    │
 └──────────────────────────────────────────────────────┘
@@ -56,7 +56,7 @@ transport/                  libdatachannel 封装、RTP 打包、ICE restart
 audio/                      媒体管线、设备层(ALSA/WASAPI)、APM、Opus、抖动缓冲
 signaling/                  信令内部接口 + WebSocket 参考适配器
 common/                     日志、回调线程、SPSC 无锁队列
-tests/                      smoke / net_loopback / device / statemachine
+tests/                      smoke / engine_p2 / net_loopback / device / selftest / pacing / start_failure / callback_selfstop / jitter / statemachine
 third_party/                依赖锁定清单（deps.lock.json）与本地构建产物
 cmake/                      CMake 包模板（WebRtcVoiceConfig.cmake.in）
 WebRtcVoice-V1.md            权威设计文档（本地维护，不入库）
@@ -133,7 +133,8 @@ bash build_deps.sh all
 ctest --test-dir build --output-on-failure
 ```
 
-期望 **4/4 通过**（smoke / net_loopback / device / statemachine），Windows 加 `-C Release`。
+期望 **11/11 通过**（smoke / engine_p2 / net_loopback / device / selftest / pacing / start_failure / callback_selfstop / jitter / rtp_header / statemachine），Windows 加 `-C Release`。
+`selftest` 在无音频设备的 CI 环境会自动 SKIP（仍计为通过）；`pacing` 用假设备验证播放节拍，不依赖硬件。
 库产物在 `build/`；`bash build_deps.sh dist` 另出 `dist/lib/linux-x64/`。
 
 ### 手工构建（依赖已就绪时）
@@ -225,8 +226,14 @@ int main(void) {
 链接：库自带 CMake 包导出，标准消费方式：
 
 ```bash
-cmake --install build --prefix <SDK前缀>   # 产出 include/ + lib/ + lib/cmake/WebRtcVoice/
+# Linux（单配置生成器）
+cmake --install build --prefix <SDK前缀>
+
+# Windows（VS 多配置生成器：必须指定 --config，否则会装到 Debug 目录）
+cmake --install build --config Release --prefix <SDK前缀>
 ```
+
+产出 `include/` + `lib/` + `lib/cmake/WebRtcVoice/`。
 
 ```cmake
 list(APPEND CMAKE_PREFIX_PATH <SDK前缀>)
@@ -243,8 +250,9 @@ target_link_libraries(app PRIVATE WebRtcVoice::WebRtcVoice)
 | 组 | 接口 |
 |---|---|
 | 生命周期 | `vc_engine_create / init / destroy`、`vc_version`、`vc_error_string` |
-| 呼叫控制 | `vc_make_call / vc_answer / vc_hangup / vc_set_mute / vc_set_volume` |
-| 信令注入 | `vc_set_signaling`；喂入 `vc_on_incoming_call / vc_on_remote_sdp / vc_on_remote_ice` |
+| 呼叫控制 | `vc_make_call / vc_answer / vc_hangup / vc_fail_call / vc_set_mute / vc_set_volume` |
+| 音频设备自检 | `vc_start_selftest / vc_stop_selftest / vc_get_audio_levels`（麦克风→APM→扬声器，验证设备接入，与通话互斥） |
+| 信令注入 | `vc_set_signaling`；连接状态上报 `vc_set_signaling_connected`；喂入 `vc_on_incoming_call / vc_on_remote_sdp / vc_on_remote_ice` |
 | 统计诊断 | `vc_get_stats`；回调 `on_network_quality`（2s 周期）、`on_audio_level` |
 | 日志 | `vc_set_log_level / vc_set_log_callback / vc_set_log_file` |
 
@@ -257,16 +265,29 @@ target_link_libraries(app PRIVATE WebRtcVoice::WebRtcVoice)
 | `smoke` | C ABI、状态迁移、单路拒呼、回调串行、NULL 安全 |
 | `net_loopback` | 双引擎回环 ICE+DTLS 建连、统计、挂断闭环 |
 | `device` | 平台音频设备环回 + Opus 编解码往返（无音频端点时设备部分 SKIP） |
+| `selftest` | 音频设备自检 C API：设备接入、2s 电平查询、自检期间拒呼（无音频设备时 SKIP） |
+| `pacing` | 播放节拍：假设备 + 虚拟时钟，断言 2 秒渲染 ≈200 帧（10ms/帧），防泵帧超速（审计 P0 回归） |
+| `start_failure` | 设备打开失败必须返回 `VC_ERR_MEDIA_DEVICE_OPEN` 并上报 `VC_DEV_UNAVAILABLE`，不得静默降级 |
+| `callback_selfstop` | 回调线程内停止自身不得死锁，随后销毁回调线程对象不得崩溃；队列过载按 1024 上限丢弃（引擎 P1-3/P2-4 回归） |
+| `engine_p2` | 无信令拨号拒绝、超长输入拒绝、`vc_set_signaling_connected` 触发 `on_signaling_conn`（引擎 P2 回归） |
+| `jitter` | 抖动缓冲：乱序重排、重复丢弃、预缓冲、丢包跳过、16 位序号回绕（审计 P1-1） |
+| `rtp_header` | RTP 头完整解析：CSRC/扩展/padding、动态 PT、截断/越界拒绝、RTCP 识别（transport 审计 P1-1） |
 | `statemachine` | 6×11=66 组合全迁移（17 合法 + 49 非法）+ 生命周期路径 |
 
 每次改动后必跑 `ctest`（Windows 加 `-C Release`）。
 
 ## 已知限制
 
-- `rtt_ms` / 丢包 / 抖动为占位值（RTCP 未接入；码率是真实值）
+- `rtt_ms` 取 RTCP RR（约 1s 粒度）；丢包/抖动为接收侧统计（RFC 3550 序号 + 到达间隔），与对端实现存在正常差异
 - 仅局域网 host 候选（STUN/TURN 未实现）
 - WASAPI 编译/链接/运行已验证，真机有声卡设备的采集/播放终验待做
-- 抖动缓冲为简单队列（待替换 NetEq）
+- 自检与通话均使用系统默认输入/输出设备（未提供设备枚举/切换）
+- `codec_priority` 当前仅支持 0（Opus）；传 1（G.711）时 `vc_engine_init` 返回 `VC_ERR_NOT_SUPPORTED`
+- 信令回调（`send_offer` / `send_answer` / `send_ice` / `send_hangup`）内禁止重入引擎或调用 `vc_engine_destroy`，需在回调返回后由调用方线程销毁
+- `vc_engine_destroy` 前必须保证没有其他线程正在调用同一引擎 API（库不做“边用边销毁”保护）
+- 日志级别/回调/文件为进程级全局配置；多引擎共享，文件以 `vc_set_log_file(e, NULL)` 关闭
+- 未注入可用信令（`send_offer`/`send_answer`）时，`vc_make_call`/`vc_answer` 返回 `VC_ERR_INVALID_STATE`
+- 抖动缓冲为自研重排/预缓冲实现（无时间伸缩/自适应深度，待替换 NetEq）
 
 完整待办与优先级见本地 `WebRtcVoice-开发说明.md` §7（该文档不随仓库分发）。
 

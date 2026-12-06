@@ -26,6 +26,15 @@ int64_t NowMs() {
         .count();
 }
 
+/* 输入长度上限（审计 P2-7）：拒绝畸形/超长输入，避免内存放大 */
+constexpr std::size_t kMaxPeerIdLen = 256;
+constexpr std::size_t kMaxSdpLen = 256 * 1024;
+constexpr std::size_t kMaxCandidateLen = 4096;
+
+bool TooLong(const char* s, std::size_t max) {
+    return s != nullptr && std::strlen(s) > max;
+}
+
 } // namespace
 
 Engine::Engine(const VCConfig* cfg) {
@@ -62,6 +71,11 @@ int Engine::Init(const VCCallbacks* cb) {
     std::lock_guard<std::mutex> lk(mutex_);
     if (initialized_) {
         return VC_ERR_INVALID_STATE;
+    }
+    if (config_.codec_priority != 0) {
+        /* 当前仅实现 Opus(0)；G.711 未实现，明确拒绝而不是静默按 Opus 运行 */
+        VC_LOGE("unsupported codec_priority=%d (only 0=Opus)", config_.codec_priority);
+        return VC_ERR_NOT_SUPPORTED;
     }
     callbacks_ = *cb;
 
@@ -105,12 +119,16 @@ void Engine::Shutdown() {
      * 其回调仅投递到已停止的回调线程（直接丢弃），不会回锁 mutex_ */
     {
         std::lock_guard<std::mutex> lk(mutex_);
-        StopMediaLocked();
-        if (transport_) {
-            transport_->Close();
-            transport_.reset();
-            transport_active_ = false;
-        }
+        StopCallLocked();
+        selftest_active_ = false;
+        /* 复位通话残留状态，保证再次 Init 时引擎处于干净 idle（审计 P2-5） */
+        current_call_ = 0;
+        peer_id_.clear();
+        muted_ = false;
+        ice_restarting_ = false;
+        ring_deadline_ms_.store(0);
+        ice_deadline_ms_.store(0);
+        sm_.ResetToIdle();
     }
     VC_LOGI("engine shutdown");
 }
@@ -119,12 +137,22 @@ int Engine::MakeCall(const char* peer_id, VCCallHandle* out) {
     if (peer_id == nullptr || out == nullptr) {
         return VC_ERR_INVALID_ARG;
     }
-    std::lock_guard<std::mutex> lk(mutex_);
+    if (TooLong(peer_id, kMaxPeerIdLen)) {
+        return VC_ERR_INVALID_ARG;
+    }
+    std::unique_lock<std::mutex> lk(mutex_);
     if (!initialized_) {
         return VC_ERR_NOT_INITIALIZED;
     }
     if (sm_.State() != VC_STATE_IDLE) {
         return VC_ERR_ALREADY_EXISTS; /* 单路约束 */
+    }
+    if (selftest_active_) {
+        return VC_ERR_INVALID_STATE; /* 自检测试占用媒体链路 */
+    }
+    /* 未注入可用信令时不得静默发起"永远发不出 offer"的呼叫（审计 P2-6） */
+    if (!has_signaling_ || signaling_.send_offer == nullptr) {
+        return VC_ERR_INVALID_STATE;
     }
 
     *out = current_call_ = ++next_call_handle_;
@@ -136,10 +164,13 @@ int Engine::MakeCall(const char* peer_id, VCCallHandle* out) {
     VC_LOGI("make_call peer=%s call=%u", peer_id, static_cast<unsigned>(*out));
 
     /* 先迁移成功再执行动作（硬约束 4）：创建传输 + 生成 offer + 信令发出 */
+    const uint64_t gen = transport_gen_.fetch_add(1, std::memory_order_relaxed) + 1;
+    listener_ = std::make_unique<CallListener>(this, gen);
     transport_ = std::make_unique<RtcTransport>();
-    const int crc = transport_->Create(config_, this);
+    const int crc = transport_->Create(config_, listener_.get(), /*as_answerer=*/false);
     if (crc != VC_OK) {
         transport_.reset();
+        listener_.reset();
         sm_.Handle(CallEvent::Hangup);
         FinishCallLocked();
         return crc;
@@ -148,19 +179,29 @@ int Engine::MakeCall(const char* peer_id, VCCallHandle* out) {
 
     std::string offer;
     int rc = transport_->CreateOffer(offer);
-    if (rc == VC_OK && has_signaling_ && signaling_.send_offer != nullptr) {
-        if (signaling_.send_offer(peer_id_.c_str(), offer.c_str(), signaling_.user_data) != 0) {
-            rc = VC_ERR_SIG_SEND;
-        }
-    }
     if (rc != VC_OK) {
-        /* 信令发送失败回滚 */
-        transport_->Close();
-        transport_.reset();
-        transport_active_ = false;
+        StopCallLocked();
         sm_.Handle(CallEvent::Hangup);
         FinishCallLocked();
         return rc;
+    }
+    auto send_offer = signaling_.send_offer;
+    void* ud = signaling_.user_data;
+    std::string peer = peer_id_;
+    const VCCallHandle call = *out;
+    /* 锁外调用用户信令回调，避免用户重入引擎时死锁（审计 P1-1） */
+    lk.unlock();
+    const int send_rc = send_offer(peer.c_str(), offer.c_str(), ud);
+    lk.lock();
+    if (current_call_ != call) {
+        return send_rc != 0 ? VC_ERR_SIG_SEND : VC_OK; /* 回调内已挂断/重入 */
+    }
+    if (send_rc != 0) {
+        /* 信令发送失败回滚 */
+        sm_.Handle(CallEvent::Hangup);
+        StopCallLocked();
+        FinishCallLocked();
+        return VC_ERR_SIG_SEND;
     }
     /* 启动响铃超时（ring_timeout_ms） */
     ring_deadline_ms_.store(NowMs() + config_.ring_timeout_ms);
@@ -169,45 +210,64 @@ int Engine::MakeCall(const char* peer_id, VCCallHandle* out) {
 }
 
 int Engine::Answer(VCCallHandle call) {
-    std::lock_guard<std::mutex> lk(mutex_);
+    std::unique_lock<std::mutex> lk(mutex_);
     if (!initialized_) {
         return VC_ERR_NOT_INITIALIZED;
     }
     if (call != current_call_) {
         return VC_ERR_INVALID_ARG;
     }
+    /* 无传输的来电只能停在 ringing：不得先迁到 connecting 再返回成功（审计 P1-5） */
+    if (!transport_active_ || !transport_) {
+        return VC_ERR_INVALID_STATE;
+    }
+    /* 无法回送 answer 时不得接听（审计 P2-6） */
+    if (!has_signaling_ || signaling_.send_answer == nullptr) {
+        return VC_ERR_INVALID_STATE;
+    }
     if (!sm_.Handle(CallEvent::LocalAnswer)) { /* 仅 ringing 允许 */
         return VC_ERR_INVALID_STATE;
     }
     VC_LOGI("answer call=%u", static_cast<unsigned>(call));
-    if (transport_active_) {
-        std::string answer;
-        int rc = transport_->CreateAnswer(answer);
-        if (rc == VC_OK && has_signaling_ && signaling_.send_answer != nullptr) {
-            if (signaling_.send_answer(peer_id_.c_str(), answer.c_str(),
-                                       signaling_.user_data) != 0) {
-                rc = VC_ERR_SIG_SEND;
-            }
-        }
-        if (rc != VC_OK) {
-            StopMediaLocked();
-            transport_->Close();
-            transport_.reset();
-            transport_active_ = false;
-            sm_.Handle(CallEvent::Failure);
-            PostCallFailed(rc);
-            FinishCallLocked();
-            return rc;
-        }
-        StartMediaLocked(); /* 被叫接听即启动媒体链路 */
-        ring_deadline_ms_.store(0);
-        ice_deadline_ms_.store(NowMs() + config_.ice_timeout_ms);
+
+    std::string answer;
+    const int arc = transport_->CreateAnswer(answer);
+    if (arc != VC_OK) {
+        FailCallLocked(arc);
+        return arc;
     }
+
+    const bool has_signal = has_signaling_ && signaling_.send_answer != nullptr;
+    auto send_answer = signaling_.send_answer;
+    void* ud = signaling_.user_data;
+    std::string peer = peer_id_;
+    const VCCallHandle call_id = call;
+    /* 锁外发送 answer，避免用户信令回调重入引擎造成死锁（审计 P1-1） */
+    lk.unlock();
+    const int send_rc = has_signal ? send_answer(peer.c_str(), answer.c_str(), ud) : 0;
+    lk.lock();
+    if (current_call_ != call_id || sm_.State() != VC_STATE_CONNECTING) {
+        return send_rc != 0 ? VC_ERR_SIG_SEND : VC_OK; /* 发送期间被并发挂断 */
+    }
+    if (send_rc != 0) {
+        FailCallLocked(VC_ERR_SIG_SEND);
+        return VC_ERR_SIG_SEND;
+    }
+
+    const int mrc = StartMediaLocked(); /* 被叫接听即启动媒体链路 */
+    if (mrc != VC_OK) {
+        /* 设备/编解码不可用：通知对端后终止无媒体通话 */
+        PostHangupLocked(mrc);
+        FailCallLocked(mrc);
+        return mrc;
+    }
+    ring_deadline_ms_.store(0);
+    ice_deadline_ms_.store(NowMs() + config_.ice_timeout_ms);
     return VC_OK;
 }
 
 int Engine::Hangup(VCCallHandle call, int reason) {
-    std::lock_guard<std::mutex> lk(mutex_);
+    std::unique_lock<std::mutex> lk(mutex_);
     if (!initialized_) {
         return VC_ERR_NOT_INITIALIZED;
     }
@@ -219,16 +279,34 @@ int Engine::Hangup(VCCallHandle call, int reason) {
     }
     sm_.Handle(CallEvent::Hangup); /* -> closed（on_call_state 已派发） */
     VC_LOGI("hangup call=%u reason=%d", static_cast<unsigned>(call), reason);
-    if (has_signaling_ && signaling_.send_hangup != nullptr) {
-        signaling_.send_hangup(peer_id_.c_str(), reason, signaling_.user_data);
-    }
-    StopMediaLocked();
-    if (transport_) {
-        transport_->Close();
-        transport_.reset();
-        transport_active_ = false;
-    }
+    const bool has_signal = has_signaling_ && signaling_.send_hangup != nullptr;
+    auto send_hangup = signaling_.send_hangup;
+    void* ud = signaling_.user_data;
+    std::string peer = peer_id_;
+    StopCallLocked();
     FinishCallLocked();
+    /* 锁外发送 hangup，避免持锁调用用户信令回调（审计 P1-1） */
+    lk.unlock();
+    if (has_signal) {
+        send_hangup(peer.c_str(), reason, ud);
+    }
+    return VC_OK;
+}
+
+int Engine::FailCall(VCCallHandle call, int reason) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (!initialized_) {
+        return VC_ERR_NOT_INITIALIZED;
+    }
+    if (sm_.State() == VC_STATE_IDLE) {
+        return VC_ERR_INVALID_STATE;
+    }
+    if (call == 0 || call != current_call_) {
+        return VC_ERR_INVALID_ARG;
+    }
+    VC_LOGI("remote fail call=%u reason=%d", static_cast<unsigned>(call), reason);
+    /* 对端已结束/拒接：不再回发 hangup，只派发 on_call_failed + CLOSED 并清理 */
+    FailCallLocked(reason);
     return VC_OK;
 }
 
@@ -262,6 +340,77 @@ int Engine::SetVolume(int level) {
     return VC_OK;
 }
 
+/* ---------- 本地自检（self-test） ---------- */
+
+int Engine::StartSelfTest(int enable_ns, int enable_agc) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (!initialized_) {
+        return VC_ERR_NOT_INITIALIZED;
+    }
+    if (selftest_active_) {
+        return VC_OK; /* 幂等 */
+    }
+    if (current_call_ != 0) {
+        return VC_ERR_INVALID_STATE; /* 通话中禁止自检 */
+    }
+    VCConfig cfg = config_;
+    cfg.enable_aec = 0; /* 自检必须关 AEC，否则扬声器声音会被消除 */
+    cfg.enable_ns = enable_ns ? 1 : 0;
+    cfg.enable_agc = enable_agc ? 1 : 0;
+
+    auto p = std::make_unique<MediaPipeline>();
+    const int rc = p->Start(cfg, nullptr);
+    if (rc != VC_OK) {
+        VC_LOGW("selftest start failed rc=%d", rc);
+        return rc;
+    }
+    p->SetVolume(volume_);
+    pipeline_ = std::move(p);
+    pipeline_raw_.store(pipeline_.get(), std::memory_order_release);
+    selftest_active_ = true;
+    VC_LOGI("selftest started (ns=%d agc=%d)", cfg.enable_ns, cfg.enable_agc);
+    return VC_OK;
+}
+
+int Engine::StopSelfTest() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (!selftest_active_) {
+        return VC_OK; /* 幂等 */
+    }
+    pipeline_raw_.store(nullptr, std::memory_order_release);
+    if (pipeline_) {
+        pipeline_->Stop();
+        pipeline_.reset();
+    }
+    selftest_active_ = false;
+    VC_LOGI("selftest stopped");
+    return VC_OK;
+}
+
+int Engine::GetAudioLevels(int* capture_level, int* render_level) {
+    if (capture_level == nullptr && render_level == nullptr) {
+        return VC_ERR_INVALID_ARG;
+    }
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (!initialized_) {
+        return VC_ERR_NOT_INITIALIZED;
+    }
+    if (!selftest_active_) {
+        return VC_ERR_INVALID_STATE;
+    }
+    MediaPipeline* p = pipeline_raw_.load(std::memory_order_acquire);
+    if (p == nullptr) {
+        return VC_ERR_INVALID_STATE;
+    }
+    if (capture_level != nullptr) {
+        *capture_level = p->local_level();
+    }
+    if (render_level != nullptr) {
+        *render_level = p->remote_level();
+    }
+    return VC_OK;
+}
+
 int Engine::SetSignaling(const VCSignaling* sig) {
     if (sig == nullptr) {
         return VC_ERR_INVALID_ARG;
@@ -272,8 +421,25 @@ int Engine::SetSignaling(const VCSignaling* sig) {
     return VC_OK;
 }
 
+int Engine::SetSignalingConnected(int connected) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (!initialized_) {
+        return VC_ERR_NOT_INITIALIZED;
+    }
+    if (callbacks_.on_signaling_conn != nullptr) {
+        auto cb = callbacks_.on_signaling_conn;
+        void* ud = callbacks_.user_data;
+        const int state = connected ? 1 : 0;
+        callback_thread_.Post([cb, state, ud]() { cb(state, ud); });
+    }
+    return VC_OK;
+}
+
 int Engine::OnIncomingCall(const char* peer_id, const char* sdp, VCCallHandle* out) {
     if (peer_id == nullptr || sdp == nullptr) {
+        return VC_ERR_INVALID_ARG;
+    }
+    if (TooLong(peer_id, kMaxPeerIdLen) || TooLong(sdp, kMaxSdpLen)) {
         return VC_ERR_INVALID_ARG;
     }
     std::lock_guard<std::mutex> lk(mutex_);
@@ -282,6 +448,9 @@ int Engine::OnIncomingCall(const char* peer_id, const char* sdp, VCCallHandle* o
     }
     if (sm_.State() != VC_STATE_IDLE) {
         return VC_ERR_SIG_BUSY; /* 通话中收到新来电按占线处理 */
+    }
+    if (selftest_active_) {
+        return VC_ERR_INVALID_STATE; /* 自检测试占用媒体链路 */
     }
 
     current_call_ = ++next_call_handle_;
@@ -307,23 +476,19 @@ int Engine::OnIncomingCall(const char* peer_id, const char* sdp, VCCallHandle* o
             static_cast<unsigned>(current_call_));
 
     /* 先迁移成功再执行动作：创建传输并设置远端 offer */
+    const uint64_t gen = transport_gen_.fetch_add(1, std::memory_order_relaxed) + 1;
+    listener_ = std::make_unique<CallListener>(this, gen);
     transport_ = std::make_unique<RtcTransport>();
-    const int crc = transport_->Create(config_, this);
+    const int crc = transport_->Create(config_, listener_.get(), /*as_answerer=*/true);
     if (crc != VC_OK) {
         transport_.reset();
-        sm_.Handle(CallEvent::Failure);
-        PostCallFailed(crc);
-        FinishCallLocked();
+        listener_.reset();
+        FailCallLocked(crc);
         return crc;
     }
     transport_active_ = true;
     if (transport_->SetRemoteSdp(sdp, true) != VC_OK) {
-        transport_->Close();
-        transport_.reset();
-        transport_active_ = false;
-        sm_.Handle(CallEvent::Failure);
-        PostCallFailed(VC_ERR_INVALID_ARG);
-        FinishCallLocked();
+        FailCallLocked(VC_ERR_INVALID_ARG);
         return VC_ERR_INVALID_ARG;
     }
     return VC_OK;
@@ -333,7 +498,10 @@ int Engine::OnRemoteSdp(VCCallHandle call, const char* sdp) {
     if (sdp == nullptr) {
         return VC_ERR_INVALID_ARG;
     }
-    std::lock_guard<std::mutex> lk(mutex_);
+    if (TooLong(sdp, kMaxSdpLen)) {
+        return VC_ERR_INVALID_ARG;
+    }
+    std::unique_lock<std::mutex> lk(mutex_);
     if (!initialized_) {
         return VC_ERR_NOT_INITIALIZED;
     }
@@ -342,24 +510,25 @@ int Engine::OnRemoteSdp(VCCallHandle call, const char* sdp) {
     }
     if (sm_.State() == VC_STATE_CALLING) {
         /* 主叫收到被叫 answer：calling -> connecting */
+        if (!transport_active_ || !transport_) {
+            return VC_ERR_INVALID_STATE; /* 无传输不得停在半连接状态（审计 P1-5） */
+        }
         if (!sm_.Handle(CallEvent::RemoteAnswer)) {
             return VC_ERR_INVALID_STATE;
         }
-        if (transport_active_) {
-            if (transport_->SetRemoteSdp(sdp, false) != VC_OK) {
-                StopMediaLocked();
-                transport_->Close();
-                transport_.reset();
-                transport_active_ = false;
-                sm_.Handle(CallEvent::Failure);
-                PostCallFailed(VC_ERR_INVALID_ARG);
-                FinishCallLocked();
-                return VC_ERR_INVALID_ARG;
-            }
-            StartMediaLocked(); /* 主叫收到 answer 后启动媒体链路 */
-            ring_deadline_ms_.store(0);
-            ice_deadline_ms_.store(NowMs() + config_.ice_timeout_ms);
+        if (transport_->SetRemoteSdp(sdp, false) != VC_OK) {
+            FailCallLocked(VC_ERR_INVALID_ARG);
+            return VC_ERR_INVALID_ARG;
         }
+        const int mrc = StartMediaLocked(); /* 主叫收到 answer 后启动媒体链路 */
+        if (mrc != VC_OK) {
+            /* 设备/编解码不可用：通知对端后终止无媒体通话 */
+            PostHangupLocked(mrc);
+            FailCallLocked(mrc);
+            return mrc;
+        }
+        ring_deadline_ms_.store(0);
+        ice_deadline_ms_.store(NowMs() + config_.ice_timeout_ms);
         return VC_OK;
     }
     if (sm_.State() == VC_STATE_CONNECTED) {
@@ -375,8 +544,13 @@ int Engine::OnRemoteSdp(VCCallHandle call, const char* sdp) {
         if (!as_answer && has_signaling_ && signaling_.send_answer != nullptr) {
             std::string answer;
             if (transport_->CreateAnswer(answer) == VC_OK) {
-                signaling_.send_answer(peer_id_.c_str(), answer.c_str(),
-                                       signaling_.user_data);
+                auto send_answer = signaling_.send_answer;
+                void* ud = signaling_.user_data;
+                std::string peer = peer_id_;
+                /* 锁外发送，避免持锁调用用户信令回调（审计 P1-1） */
+                lk.unlock();
+                send_answer(peer.c_str(), answer.c_str(), ud);
+                lk.lock();
             }
         }
         return VC_OK;
@@ -387,6 +561,9 @@ int Engine::OnRemoteSdp(VCCallHandle call, const char* sdp) {
 
 int Engine::OnRemoteIce(VCCallHandle call, const char* cand) {
     if (cand == nullptr) {
+        return VC_ERR_INVALID_ARG;
+    }
+    if (TooLong(cand, kMaxCandidateLen)) {
         return VC_ERR_INVALID_ARG;
     }
     std::lock_guard<std::mutex> lk(mutex_);
@@ -466,50 +643,84 @@ void Engine::PostCallFailed(int errcode) {
 /* ==========================================================================
  * RtcTransport::Listener（libdatachannel 处理线程）
  * 一律投递回调线程串行处理：不得在此阻塞、不得直接取 mutex_。
+ * 每次通话一个 CallListener，携带代次；旧 transport 的迟到事件在执行时被丢弃。
  * ========================================================================== */
 
-void Engine::OnIceState(VCIceState state) {
-    callback_thread_.Post([this, state]() {
-        std::lock_guard<std::mutex> lk(mutex_);
-        if (initialized_) {
-            HandleIceStateLocked(state);
+void Engine::CallListener::OnIceState(VCIceState state) {
+    Engine* e = engine_;
+    const uint64_t gen = gen_;
+    e->callback_thread_.Post([e, gen, state]() {
+        std::lock_guard<std::mutex> lk(e->mutex_);
+        if (!e->initialized_ ||
+            gen != e->transport_gen_.load(std::memory_order_acquire)) {
+            return; /* 通话已结束或属于旧 transport */
+        }
+        e->HandleIceStateLocked(state);
+    });
+}
+
+void Engine::CallListener::OnIceCandidate(const std::string& candidate) {
+    Engine* e = engine_;
+    const uint64_t gen = gen_;
+    e->callback_thread_.Post([e, gen, candidate]() {
+        std::string peer;
+        int (*send_ice)(const char*, const char*, void*) = nullptr;
+        void* ud = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(e->mutex_);
+            if (!e->initialized_ || e->current_call_ == 0 ||
+                gen != e->transport_gen_.load(std::memory_order_acquire)) {
+                return;
+            }
+            if (!e->has_signaling_ || e->signaling_.send_ice == nullptr) {
+                return;
+            }
+            peer = e->peer_id_;
+            send_ice = e->signaling_.send_ice;
+            ud = e->signaling_.user_data;
+        }
+        /* 锁外调用用户信令回调（审计 P1-1） */
+        if (send_ice(peer.c_str(), candidate.c_str(), ud) != 0) {
+            VC_LOGW("send_ice failed, peer=%s", peer.c_str());
         }
     });
 }
 
-void Engine::OnIceCandidate(const std::string& candidate) {
-    callback_thread_.Post([this, candidate]() {
-        std::lock_guard<std::mutex> lk(mutex_);
-        if (initialized_) {
-            SendIceLocked(candidate);
+void Engine::CallListener::OnConnected() {
+    Engine* e = engine_;
+    const uint64_t gen = gen_;
+    e->callback_thread_.Post([e, gen]() {
+        std::lock_guard<std::mutex> lk(e->mutex_);
+        if (!e->initialized_ || e->current_call_ == 0 ||
+            gen != e->transport_gen_.load(std::memory_order_acquire)) {
+            return; /* 迟到的 connected 事件不得串到新通话 */
         }
+        e->HandleConnectedLocked();
     });
 }
 
-void Engine::OnConnected() {
-    callback_thread_.Post([this]() {
-        std::lock_guard<std::mutex> lk(mutex_);
-        if (initialized_) {
-            HandleConnectedLocked();
-        }
-    });
-}
-
-void Engine::OnRtpPacket(const uint8_t* data, std::size_t len) {
-    /* libdatachannel 线程：转发到媒体链路（不持锁、不投递，热路径）。
-     * 生命周期安全：StopMediaLocked 先摘 pipeline_raw_，再关 transport（join 本线程），
-     * 因此管线析构时不可能有在途调用。 */
-    if (MediaPipeline* p = pipeline_raw_.load(std::memory_order_acquire)) {
+void Engine::CallListener::OnRtpPacket(const uint8_t* data, std::size_t len) {
+    Engine* e = engine_;
+    if (gen_ != e->transport_gen_.load(std::memory_order_acquire)) {
+        return; /* 旧 transport 的包直接丢弃 */
+    }
+    /* 生命周期安全由 StopCallLocked 的顺序保证：先摘 pipeline_raw_ 并关闭
+     * transport（join 本线程），之后才销毁管线，故此处指针必然有效。 */
+    if (MediaPipeline* p = e->pipeline_raw_.load(std::memory_order_acquire)) {
         p->OnRtpPacket(data, len);
     }
 }
 
-void Engine::OnDisconnected() {
-    callback_thread_.Post([this]() {
-        std::lock_guard<std::mutex> lk(mutex_);
-        if (initialized_) {
-            HandleDisconnectedLocked();
+void Engine::CallListener::OnDisconnected() {
+    Engine* e = engine_;
+    const uint64_t gen = gen_;
+    e->callback_thread_.Post([e, gen]() {
+        std::lock_guard<std::mutex> lk(e->mutex_);
+        if (!e->initialized_ || e->current_call_ == 0 ||
+            gen != e->transport_gen_.load(std::memory_order_acquire)) {
+            return;
         }
+        e->HandleDisconnectedLocked();
     });
 }
 
@@ -521,9 +732,8 @@ void Engine::HandleIceStateLocked(VCIceState state) {
     if (state == VC_ICE_FAILED) {
         const VCCallState s = sm_.State();
         if (s != VC_STATE_IDLE && s != VC_STATE_CLOSED) {
-            sm_.Handle(CallEvent::Failure);
-            PostCallFailed(VC_ERR_NET_ICE_FAILED);
-            FinishCallLocked();
+            /* 统一失败出口：关 transport、停管线、复位状态（审计 P0-2/P1-6） */
+            FailCallLocked(VC_ERR_NET_ICE_FAILED);
         }
     }
 }
@@ -531,55 +741,58 @@ void Engine::HandleIceStateLocked(VCIceState state) {
 void Engine::HandleConnectedLocked() {
     if (sm_.State() == VC_STATE_CONNECTING) {
         sm_.Handle(CallEvent::IceConnected); /* connecting -> connected */
+        ice_deadline_ms_.store(0);           /* 清除连接超时，避免空操作回调（审计 P3-5） */
         VC_LOGI("call connected (ICE+DTLS ready)");
     }
     if (ice_restarting_) {
         ice_restarting_ = false;
+        ice_deadline_ms_.store(0); /* ICE restart 完成，取消独立超时（审计 P2-8） */
         VC_LOGI("ICE restart completed");
     }
 }
 
 void Engine::HandleDisconnectedLocked() {
     const VCCallState s = sm_.State();
-    if (s == VC_STATE_CONNECTED) {
-        /* 先尝试 ICE restart 保通话（网络切换），失败才判死 */
-        if (!ice_restarting_ && transport_active_ && has_signaling_ &&
-            signaling_.send_offer != nullptr) {
-            std::string offer;
-            if (transport_->RestartIce(offer) == VC_OK &&
-                signaling_.send_offer(peer_id_.c_str(), offer.c_str(),
-                                      signaling_.user_data) == 0) {
-                ice_restarting_ = true;
-                VC_LOGI("network disconnected, ICE restart initiated");
-                return;
-            }
-            VC_LOGW("ICE restart failed, closing call");
-        }
-        sm_.Handle(CallEvent::Failure);
-        PostCallFailed(VC_ERR_NET_DISCONNECTED);
-        StopMediaLocked();
-        if (transport_) {
-            transport_->Close();
-            transport_.reset();
-            transport_active_ = false;
-        }
-        FinishCallLocked();
-    }
-}
-
-void Engine::SendIceLocked(const std::string& candidate) {
-    if (current_call_ == 0 || !has_signaling_ || signaling_.send_ice == nullptr) {
+    if (s != VC_STATE_CONNECTED) {
         return;
     }
-    if (signaling_.send_ice(peer_id_.c_str(), candidate.c_str(),
-                            signaling_.user_data) != 0) {
-        VC_LOGW("send_ice failed, peer=%s", peer_id_.c_str());
+    /* 先尝试 ICE restart 保通话（网络切换），失败才判死 */
+    if (!ice_restarting_ && transport_active_ && has_signaling_ &&
+        signaling_.send_offer != nullptr) {
+        std::string offer;
+        if (transport_->RestartIce(offer) == VC_OK) {
+            ice_restarting_ = true;
+            /* ICE restart 独立超时：挂起不恢复时由 HandleIceTimeoutLocked 终止（审计 P2-8） */
+            ice_deadline_ms_.store(NowMs() + config_.ice_timeout_ms);
+            auto cb = signaling_.send_offer;
+            void* ud = signaling_.user_data;
+            std::string peer = peer_id_;
+            const VCCallHandle call = current_call_;
+            /* 已持锁：offer 发送投递到回调线程，失败后再回锁终止通话（审计 P1-1） */
+            callback_thread_.Post([this, cb, peer = std::move(peer),
+                                   offer = std::move(offer), ud, call]() {
+                if (cb(peer.c_str(), offer.c_str(), ud) == 0) {
+                    return;
+                }
+                std::lock_guard<std::mutex> lk(mutex_);
+                if (!initialized_ || current_call_ != call ||
+                    sm_.State() != VC_STATE_CONNECTED) {
+                    return;
+                }
+                VC_LOGW("ICE restart offer send failed, closing call");
+                FailCallLocked(VC_ERR_NET_DISCONNECTED);
+            });
+            VC_LOGI("network disconnected, ICE restart initiated");
+            return;
+        }
+        VC_LOGW("ICE restart failed, closing call");
     }
+    FailCallLocked(VC_ERR_NET_DISCONNECTED);
 }
 
-void Engine::StartMediaLocked() {
+int Engine::StartMediaLocked() {
     if (pipeline_ || !transport_active_) {
-        return;
+        return VC_OK;
     }
     pipeline_ = std::make_unique<MediaPipeline>();
     pipeline_->SetDeviceEventCallback([this](int event) {
@@ -593,24 +806,65 @@ void Engine::StartMediaLocked() {
             callback_thread_.Post([cb, event, ud]() { cb(event, ud); });
         });
     });
-    if (pipeline_->Start(config_, transport_.get()) != VC_OK) {
-        VC_LOGW("media pipeline start failed, call continues without media");
+    /* 把协商结果交给管线：动态 PT 与 transport 一致的 SSRC（审计 P1-2 / P2-2） */
+    pipeline_->SetLocalSsrc(transport_->LocalSsrc());
+    pipeline_->SetPayloadType(transport_->NegotiatedPayloadType());
+    const int rc = pipeline_->Start(config_, transport_.get());
+    if (rc != VC_OK) {
+        VC_LOGE("media pipeline start failed rc=%d", rc);
+        pipeline_->Stop();
         pipeline_.reset();
-        return;
+        return rc;
     }
     pipeline_->SetMute(muted_);
     pipeline_->SetVolume(volume_);
     pipeline_raw_.store(pipeline_.get(), std::memory_order_release);
+    return VC_OK;
 }
 
-void Engine::StopMediaLocked() {
-    /* 顺序关键：先摘指针（新回调即跳过），transport 关闭 join 网络线程后，
-     * 在途 OnRtpPacket 已全部结束，可安全销毁管线 */
+void Engine::StopCallLocked() {
+    /* 顺序关键（审计 P0-1/P1-6）：
+     * 1) 代次自增：在途/排队事件立即失效；
+     * 2) 摘 pipeline_raw_：新 RTP 回调直接跳过；
+     * 3) 关闭 transport：join 网络线程，在途 OnRtpPacket 全部结束后才继续；
+     * 4) 释放监听器并销毁管线，此时不可能再有回调引用管线。 */
+    transport_gen_.fetch_add(1, std::memory_order_acq_rel);
     pipeline_raw_.store(nullptr, std::memory_order_release);
+    if (transport_) {
+        transport_->Close();
+        transport_.reset();
+    }
+    transport_active_ = false;
+    listener_.reset();
     if (pipeline_) {
         pipeline_->Stop();
         pipeline_.reset();
     }
+}
+
+void Engine::FailCallLocked(int errcode) {
+    const VCCallState s = sm_.State();
+    if (s == VC_STATE_IDLE || s == VC_STATE_CLOSED) {
+        return;
+    }
+    /* 先派发失败原因，再派发 CLOSED，UI 不会先看到关闭再看到失败（审计 P2-12） */
+    PostCallFailed(errcode);
+    sm_.Handle(CallEvent::Failure);
+    StopCallLocked();
+    FinishCallLocked();
+}
+
+void Engine::PostHangupLocked(int reason) {
+    if (!has_signaling_ || signaling_.send_hangup == nullptr) {
+        return;
+    }
+    auto cb = signaling_.send_hangup;
+    void* ud = signaling_.user_data;
+    std::string peer = peer_id_;
+    /* 投递到回调线程，避免持 mutex_ 调用用户信令回调（审计 P1-1） */
+    callback_thread_.Post([cb, peer = std::move(peer), reason, ud]() {
+        cb(peer.c_str(), reason, ud);
+    });
 }
 
 /* ==========================================================================
@@ -667,15 +921,7 @@ void Engine::HandleRingTimeoutLocked() {
     const VCCallState s = sm_.State();
     if (s == VC_STATE_CALLING || s == VC_STATE_RINGING) {
         VC_LOGW("ring timeout, call=%u", static_cast<unsigned>(current_call_));
-        sm_.Handle(CallEvent::Timeout);
-        PostCallFailed(VC_ERR_SIG_NO_ANSWER);
-        StopMediaLocked();
-        if (transport_) {
-            transport_->Close();
-            transport_.reset();
-            transport_active_ = false;
-        }
-        FinishCallLocked();
+        FailCallLocked(VC_ERR_SIG_NO_ANSWER);
     }
 }
 
@@ -683,17 +929,14 @@ void Engine::HandleIceTimeoutLocked() {
     if (current_call_ == 0) {
         return;
     }
-    if (sm_.State() == VC_STATE_CONNECTING) {
+    const VCCallState s = sm_.State();
+    if (s == VC_STATE_CONNECTING) {
         VC_LOGW("ice timeout, call=%u", static_cast<unsigned>(current_call_));
-        sm_.Handle(CallEvent::Failure);
-        PostCallFailed(VC_ERR_NET_ICE_FAILED);
-        StopMediaLocked();
-        if (transport_) {
-            transport_->Close();
-            transport_.reset();
-            transport_active_ = false;
-        }
-        FinishCallLocked();
+        FailCallLocked(VC_ERR_NET_ICE_FAILED);
+    } else if (s == VC_STATE_CONNECTED && ice_restarting_) {
+        /* ICE restart 长期未恢复：按断线处理（审计 P2-8） */
+        VC_LOGW("ice restart timeout, call=%u", static_cast<unsigned>(current_call_));
+        FailCallLocked(VC_ERR_NET_DISCONNECTED);
     }
 }
 
@@ -720,8 +963,16 @@ void Engine::HandleStatsTickLocked() {
         void* ud = callbacks_.user_data;
         const VCCallHandle call = current_call_;
         auto stats = std::make_shared<VCNetStats>(st);
-        callback_thread_.Post(
-            [cb, call, stats, ud]() { cb(call, stats.get(), ud); });
+        /* 执行前复核通话身份：结束后不再派发旧通话的统计（审计 P2-10） */
+        callback_thread_.Post([this, cb, call, stats, ud]() {
+            {
+                std::lock_guard<std::mutex> lk(mutex_);
+                if (!initialized_ || current_call_ != call) {
+                    return;
+                }
+            }
+            cb(call, stats.get(), ud);
+        });
     }
     if (callbacks_.on_audio_level != nullptr) {
         auto cb = callbacks_.on_audio_level;
@@ -729,18 +980,28 @@ void Engine::HandleStatsTickLocked() {
         const VCCallHandle call = current_call_;
         const int local = st.audio_level_local;
         const int remote = st.audio_level_remote;
-        callback_thread_.Post([cb, call, local, remote, ud]() { cb(call, local, remote, ud); });
+        callback_thread_.Post([this, cb, call, local, remote, ud]() {
+            {
+                std::lock_guard<std::mutex> lk(mutex_);
+                if (!initialized_ || current_call_ != call) {
+                    return;
+                }
+            }
+            cb(call, local, remote, ud);
+        });
     }
 }
 
 void Engine::FinishCallLocked() {
+    /* 先派发 closed -> idle，此时 current_call_ 仍保留，
+     * 保证 on_call_state(IDLE) 的 call 与其他状态一致（审计 P2-10） */
+    sm_.Handle(CallEvent::Reset);
     current_call_ = 0;
     peer_id_.clear();
     muted_ = false;
     ice_restarting_ = false;
     ring_deadline_ms_.store(0);
     ice_deadline_ms_.store(0);
-    sm_.Handle(CallEvent::Reset); /* closed -> idle，派发 on_call_state(IDLE) */
 }
 
 } // namespace vc
@@ -768,17 +1029,22 @@ VC_API VCEngine* vc_engine_create(const VCConfig* cfg) {
 }
 
 VC_API int vc_engine_init(VCEngine* e, const VCCallbacks* cb) {
-    if (e == nullptr) {
-        return VC_ERR_INVALID_ARG;
+    try {
+        if (e == nullptr) {
+            return VC_ERR_INVALID_ARG;
+        }
+        return e->impl.Init(cb);
+    } catch (...) {
+        return VC_ERR_INTERNAL;
     }
-    return e->impl.Init(cb);
 }
 
 VC_API void vc_engine_destroy(VCEngine* e) {
-    if (e == nullptr) {
-        return; /* NULL 安全；Engine::Shutdown 内部幂等 */
+    try {
+        delete e; /* NULL 安全；Engine::Shutdown 内部幂等 */
+    } catch (...) {
+        /* 析构不得把异常抛过 C ABI 边界 */
     }
-    delete e;
 }
 
 VC_API const char* vc_version(void) { return VC_VERSION_STRING; }
@@ -786,104 +1052,213 @@ VC_API const char* vc_version(void) { return VC_VERSION_STRING; }
 /* ---------- 5.6 呼叫控制 ---------- */
 
 VC_API int vc_make_call(VCEngine* e, const char* peer_id, VCCallHandle* out) {
-    if (e == nullptr) {
-        return VC_ERR_INVALID_ARG;
+    try {
+        if (e == nullptr) {
+            return VC_ERR_INVALID_ARG;
+        }
+        return e->impl.MakeCall(peer_id, out);
+    } catch (...) {
+        return VC_ERR_INTERNAL;
     }
-    return e->impl.MakeCall(peer_id, out);
 }
 
 VC_API int vc_answer(VCEngine* e, VCCallHandle call) {
-    if (e == nullptr) {
-        return VC_ERR_INVALID_ARG;
+    try {
+        if (e == nullptr) {
+            return VC_ERR_INVALID_ARG;
+        }
+        return e->impl.Answer(call);
+    } catch (...) {
+        return VC_ERR_INTERNAL;
     }
-    return e->impl.Answer(call);
 }
 
 VC_API int vc_hangup(VCEngine* e, VCCallHandle call, int reason) {
-    if (e == nullptr) {
-        return VC_ERR_INVALID_ARG;
+    try {
+        if (e == nullptr) {
+            return VC_ERR_INVALID_ARG;
+        }
+        return e->impl.Hangup(call, reason);
+    } catch (...) {
+        return VC_ERR_INTERNAL;
     }
-    return e->impl.Hangup(call, reason);
+}
+
+VC_API int vc_fail_call(VCEngine* e, VCCallHandle call, int reason) {
+    try {
+        if (e == nullptr) {
+            return VC_ERR_INVALID_ARG;
+        }
+        return e->impl.FailCall(call, reason);
+    } catch (...) {
+        return VC_ERR_INTERNAL;
+    }
 }
 
 VC_API int vc_set_mute(VCEngine* e, VCCallHandle call, int mute) {
-    if (e == nullptr) {
-        return VC_ERR_INVALID_ARG;
+    try {
+        if (e == nullptr) {
+            return VC_ERR_INVALID_ARG;
+        }
+        return e->impl.SetMute(call, mute);
+    } catch (...) {
+        return VC_ERR_INTERNAL;
     }
-    return e->impl.SetMute(call, mute);
 }
 
 VC_API int vc_set_volume(VCEngine* e, int level) {
-    if (e == nullptr) {
-        return VC_ERR_INVALID_ARG;
+    try {
+        if (e == nullptr) {
+            return VC_ERR_INVALID_ARG;
+        }
+        return e->impl.SetVolume(level);
+    } catch (...) {
+        return VC_ERR_INTERNAL;
     }
-    return e->impl.SetVolume(level);
+}
+
+/* ---------- 本地自检（self-test） ---------- */
+
+VC_API int vc_start_selftest(VCEngine* e, int enable_ns, int enable_agc) {
+    try {
+        if (e == nullptr) {
+            return VC_ERR_INVALID_ARG;
+        }
+        return e->impl.StartSelfTest(enable_ns, enable_agc);
+    } catch (...) {
+        return VC_ERR_INTERNAL;
+    }
+}
+
+VC_API int vc_stop_selftest(VCEngine* e) {
+    try {
+        if (e == nullptr) {
+            return VC_ERR_INVALID_ARG;
+        }
+        return e->impl.StopSelfTest();
+    } catch (...) {
+        return VC_ERR_INTERNAL;
+    }
+}
+
+VC_API int vc_get_audio_levels(VCEngine* e, int* capture_level, int* render_level) {
+    try {
+        if (e == nullptr) {
+            return VC_ERR_INVALID_ARG;
+        }
+        return e->impl.GetAudioLevels(capture_level, render_level);
+    } catch (...) {
+        return VC_ERR_INTERNAL;
+    }
 }
 
 /* ---------- 5.7 信令注入 ---------- */
 
 VC_API int vc_set_signaling(VCEngine* e, const VCSignaling* sig) {
-    if (e == nullptr) {
-        return VC_ERR_INVALID_ARG;
+    try {
+        if (e == nullptr) {
+            return VC_ERR_INVALID_ARG;
+        }
+        return e->impl.SetSignaling(sig);
+    } catch (...) {
+        return VC_ERR_INTERNAL;
     }
-    return e->impl.SetSignaling(sig);
+}
+
+VC_API int vc_set_signaling_connected(VCEngine* e, int connected) {
+    try {
+        if (e == nullptr) {
+            return VC_ERR_INVALID_ARG;
+        }
+        return e->impl.SetSignalingConnected(connected);
+    } catch (...) {
+        return VC_ERR_INTERNAL;
+    }
 }
 
 VC_API int vc_on_remote_sdp(VCEngine* e, VCCallHandle call, const char* sdp) {
-    if (e == nullptr) {
-        return VC_ERR_INVALID_ARG;
+    try {
+        if (e == nullptr) {
+            return VC_ERR_INVALID_ARG;
+        }
+        return e->impl.OnRemoteSdp(call, sdp);
+    } catch (...) {
+        return VC_ERR_INTERNAL;
     }
-    return e->impl.OnRemoteSdp(call, sdp);
 }
 
 VC_API int vc_on_remote_ice(VCEngine* e, VCCallHandle call, const char* cand) {
-    if (e == nullptr) {
-        return VC_ERR_INVALID_ARG;
+    try {
+        if (e == nullptr) {
+            return VC_ERR_INVALID_ARG;
+        }
+        return e->impl.OnRemoteIce(call, cand);
+    } catch (...) {
+        return VC_ERR_INTERNAL;
     }
-    return e->impl.OnRemoteIce(call, cand);
 }
 
 VC_API int vc_on_incoming_call(VCEngine* e, const char* peer_id, const char* sdp,
                                VCCallHandle* out) {
-    if (e == nullptr) {
-        return VC_ERR_INVALID_ARG;
+    try {
+        if (e == nullptr) {
+            return VC_ERR_INVALID_ARG;
+        }
+        return e->impl.OnIncomingCall(peer_id, sdp, out);
+    } catch (...) {
+        return VC_ERR_INTERNAL;
     }
-    return e->impl.OnIncomingCall(peer_id, sdp, out);
 }
 
 /* ---------- 5.8 统计与日志 ---------- */
 
 VC_API int vc_get_stats(VCEngine* e, VCCallHandle call, VCNetStats* out) {
-    if (e == nullptr) {
-        return VC_ERR_INVALID_ARG;
+    try {
+        if (e == nullptr) {
+            return VC_ERR_INVALID_ARG;
+        }
+        return e->impl.GetStats(call, out);
+    } catch (...) {
+        return VC_ERR_INTERNAL;
     }
-    return e->impl.GetStats(call, out);
 }
 
 VC_API int vc_set_log_level(VCEngine* e, int level) {
-    if (e == nullptr) {
-        return VC_ERR_INVALID_ARG;
+    try {
+        if (e == nullptr) {
+            return VC_ERR_INVALID_ARG;
+        }
+        if (level < VC_LOG_VERBOSE || level > VC_LOG_NONE) {
+            return VC_ERR_INVALID_ARG;
+        }
+        vc::Logger::Instance().SetLevel(level);
+        return VC_OK;
+    } catch (...) {
+        return VC_ERR_INTERNAL;
     }
-    if (level < VC_LOG_VERBOSE || level > VC_LOG_NONE) {
-        return VC_ERR_INVALID_ARG;
-    }
-    vc::Logger::Instance().SetLevel(level);
-    return VC_OK;
 }
 
 VC_API int vc_set_log_callback(VCEngine* e, VCLogCallback cb, void* ud) {
-    if (e == nullptr) {
-        return VC_ERR_INVALID_ARG;
+    try {
+        if (e == nullptr) {
+            return VC_ERR_INVALID_ARG;
+        }
+        vc::Logger::Instance().SetCallback(cb, ud);
+        return VC_OK;
+    } catch (...) {
+        return VC_ERR_INTERNAL;
     }
-    vc::Logger::Instance().SetCallback(cb, ud);
-    return VC_OK;
 }
 
 VC_API int vc_set_log_file(VCEngine* e, const char* path) {
-    if (e == nullptr) {
-        return VC_ERR_INVALID_ARG;
+    try {
+        if (e == nullptr) {
+            return VC_ERR_INVALID_ARG;
+        }
+        return vc::Logger::Instance().SetFile(path);
+    } catch (...) {
+        return VC_ERR_INTERNAL;
     }
-    return vc::Logger::Instance().SetFile(path);
 }
 
 } /* extern "C" */

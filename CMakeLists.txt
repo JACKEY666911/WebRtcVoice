@@ -251,6 +251,14 @@ if(WEBRTCVOICE_BUILD_TESTS)
     endif()
     add_test(NAME smoke COMMAND vc_smoke_test)
 
+    # Engine P2 回归：无信令禁止拨号、输入长度上限、信令连接状态回调
+    add_executable(vc_engine_p2_test tests/engine_p2_test.c)
+    target_link_libraries(vc_engine_p2_test PRIVATE WebRtcVoice)
+    if(MSVC)
+        target_compile_options(vc_engine_p2_test PRIVATE /utf-8)
+    endif()
+    add_test(NAME engine_p2 COMMAND vc_engine_p2_test)
+
     # 双引擎局域网回环（第 1 步完成标志）
     add_executable(vc_net_loopback_test tests/net_loopback_test.c)
     target_link_libraries(vc_net_loopback_test PRIVATE WebRtcVoice)
@@ -281,6 +289,82 @@ if(WEBRTCVOICE_BUILD_TESTS)
         target_link_libraries(vc_device_test PRIVATE ole32.lib winmm.lib crypt32.lib)
     endif()
     add_test(NAME device COMMAND vc_device_test)
+
+    # 音频设备自检（C API）：需真实音频设备，无设备时自动 SKIP
+    add_executable(vc_selftest_test tests/selftest_test.c)
+    target_link_libraries(vc_selftest_test PRIVATE WebRtcVoice)
+    if(MSVC)
+        target_compile_options(vc_selftest_test PRIVATE /utf-8)
+    endif()
+    add_test(NAME selftest COMMAND vc_selftest_test)
+
+    # 播放节拍回归：假设备 + 虚拟时钟，断言泵帧严格 100 帧/秒（审计 P0）
+    find_package(Threads REQUIRED)
+    add_executable(vc_pacing_test
+        tests/playout_pacing_test.cpp
+        tests/transport_stub.cpp
+        audio/media_pipeline.cpp
+        audio/apm_wrapper.cpp
+        audio/opus_wrapper.cpp
+        audio/jitter_buffer.cpp
+        transport/rtp_packet.cpp
+        common/logger.cpp)
+    target_include_directories(vc_pacing_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(vc_pacing_test PRIVATE Opus::opus webrtc_apm Threads::Threads)
+    if(MSVC)
+        target_compile_options(vc_pacing_test PRIVATE /utf-8)
+    endif()
+    add_test(NAME pacing COMMAND vc_pacing_test)
+
+    # 媒体启动失败可观测：设备打开失败必须返回错误码并上报 VC_DEV_UNAVAILABLE（审计 P1-2/P1-3）
+    add_executable(vc_start_failure_test
+        tests/start_failure_test.cpp
+        tests/transport_stub.cpp
+        audio/media_pipeline.cpp
+        audio/apm_wrapper.cpp
+        audio/opus_wrapper.cpp
+        audio/jitter_buffer.cpp
+        transport/rtp_packet.cpp
+        common/logger.cpp)
+    target_include_directories(vc_start_failure_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(vc_start_failure_test PRIVATE Opus::opus webrtc_apm Threads::Threads)
+    if(MSVC)
+        target_compile_options(vc_start_failure_test PRIVATE /utf-8)
+    endif()
+    add_test(NAME start_failure COMMAND vc_start_failure_test)
+
+    # 回调线程自杀防护：回调内 Stop 自身不得死锁，销毁不得崩溃（审计 P1-3）
+    add_executable(vc_callback_selfstop_test
+        tests/callback_selfstop_test.cpp
+        common/callback_thread.cpp)
+    target_include_directories(vc_callback_selfstop_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(vc_callback_selfstop_test PRIVATE Threads::Threads)
+    add_test(NAME callback_selfstop COMMAND vc_callback_selfstop_test)
+
+    # 抖动缓冲重排/去重/预缓冲/丢包跳过（审计 P1-1，纯软件无设备依赖）
+    add_executable(vc_jitter_test
+        tests/jitter_test.cpp
+        audio/jitter_buffer.cpp)
+    target_include_directories(vc_jitter_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    if(MSVC)
+        target_compile_options(vc_jitter_test PRIVATE /utf-8)
+    endif()
+    add_test(NAME jitter COMMAND vc_jitter_test)
+
+    # RTP 头完整解析：CSRC/扩展/padding/动态 PT/RTCP 识别（transport 审计 P1-1）
+    add_executable(vc_rtp_header_test
+        tests/rtp_header_test.cpp
+        transport/rtp_packet.cpp)
+    target_include_directories(vc_rtp_header_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR})
+    if(MSVC)
+        target_compile_options(vc_rtp_header_test PRIVATE /W4 /utf-8)
+    endif()
+    add_test(NAME rtp_header COMMAND vc_rtp_header_test)
 
     # 状态机全迁移单测（规格 11.3）：直接编译内部源
     add_executable(vc_statemachine_test

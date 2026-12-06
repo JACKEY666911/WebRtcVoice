@@ -36,6 +36,7 @@ constexpr Expected kTable[] = {
     {VC_STATE_CALLING, CallEvent::Timeout, VC_STATE_CLOSED},
     {VC_STATE_RINGING, CallEvent::Timeout, VC_STATE_CLOSED},
     {VC_STATE_CALLING, CallEvent::Failure, VC_STATE_CLOSED},
+    {VC_STATE_RINGING, CallEvent::Failure, VC_STATE_CLOSED},
     {VC_STATE_CONNECTING, CallEvent::Failure, VC_STATE_CLOSED},
     {VC_STATE_CONNECTED, CallEvent::Failure, VC_STATE_CLOSED},
     {VC_STATE_CLOSED, CallEvent::Reset, VC_STATE_IDLE},
@@ -173,6 +174,10 @@ int main() {
         sm.Handle(CallEvent::Reset);
         sm.Handle(CallEvent::MakeCall);
         Check(sm.Handle(CallEvent::Failure) && sm.State() == VC_STATE_CLOSED, "failure");
+        sm.Handle(CallEvent::Reset);
+        sm.Handle(CallEvent::IncomingCall);
+        Check(sm.Handle(CallEvent::Failure) && sm.State() == VC_STATE_CLOSED,
+              "incoming init failure");
     }
     { /* 反复拨挂 10 轮 */
         CallStateMachine sm;

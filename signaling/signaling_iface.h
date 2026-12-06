@@ -19,6 +19,12 @@ class SignalingSink {
 public:
     virtual ~SignalingSink() = default;
     virtual void OnSignalingConnected(bool connected) = 0;
+    /* 追加：鉴权结果（传输连通后由 login_ack 决定）；默认空实现保持既有实现兼容。
+     * ok=false 时 code 为 VC_ERR_SIG_AUTH 或服务端返回码。 */
+    virtual void OnSignalingAuth(bool ok, int code) {
+        (void)ok;
+        (void)code;
+    }
     virtual void OnIncomingCall(const std::string& call_id, const std::string& from,
                                 const std::string& sdp) = 0;
     virtual void OnRemoteAnswer(const std::string& call_id, const std::string& sdp) = 0;
@@ -47,6 +53,12 @@ public:
     virtual int SendHangup(const std::string& call_id, const std::string& to,
                            int reason) = 0;
     virtual int SendBusy(const std::string& call_id, const std::string& to) = 0;
+    /* 拒接（默认实现返回发送失败，保持既有自定义通道兼容） */
+    virtual int SendReject(const std::string& call_id, const std::string& to) {
+        (void)call_id;
+        (void)to;
+        return VC_ERR_SIG_SEND;
+    }
 
     virtual void SetSink(SignalingSink* sink) = 0;
 };
@@ -81,6 +93,7 @@ public:
 
     /* SignalingSink */
     void OnSignalingConnected(bool connected) override;
+    void OnSignalingAuth(bool ok, int code) override;
     void OnIncomingCall(const std::string& call_id, const std::string& from,
                         const std::string& sdp) override;
     void OnRemoteAnswer(const std::string& call_id, const std::string& sdp) override;
@@ -92,6 +105,8 @@ public:
 private:
     std::string CallIdForPeer(const std::string& peer);
     void MapPeerCall(const std::string& peer, const std::string& call_id);
+    /* 通话结束时清理 peer/call/handle 映射，避免 callId 无限增长与陈旧映射（审计 P1-3） */
+    void ClearCall(const std::string& call_id);
     VCCallHandle HandleForCall(const std::string& call_id);
 
     VCEngine* engine_;

@@ -28,6 +28,11 @@ int OpusEncoderWrapper::Init(int sample_rate, int channels, int bitrate_bps) {
         return VC_ERR_MEDIA_CODEC;
     }
     opus_encoder_ctl(static_cast<OpusEncoder*>(enc_), OPUS_SET_BITRATE(bitrate_bps));
+    /* 弱网适应：带内 FEC + 10% 期望丢包 + DTX 静音期抑制；复杂度 10 兼顾质量 */
+    opus_encoder_ctl(static_cast<OpusEncoder*>(enc_), OPUS_SET_INBAND_FEC(1));
+    opus_encoder_ctl(static_cast<OpusEncoder*>(enc_), OPUS_SET_PACKET_LOSS_PERC(10));
+    opus_encoder_ctl(static_cast<OpusEncoder*>(enc_), OPUS_SET_DTX(1));
+    opus_encoder_ctl(static_cast<OpusEncoder*>(enc_), OPUS_SET_COMPLEXITY(10));
     return VC_OK;
 }
 

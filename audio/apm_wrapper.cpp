@@ -41,8 +41,10 @@ int ApmWrapper::Init(int enable_aec, int enable_ns, int enable_agc) {
     cfg.noise_suppression.enabled = enable_ns != 0;
     cfg.noise_suppression.level =
         webrtc::AudioProcessing::Config::NoiseSuppression::kModerate;
-    cfg.gain_controller1.enabled = enable_agc != 0;
-    cfg.gain_controller2.enabled = false;
+    cfg.gain_controller1.enabled = false;
+    /* AGC2：自适应数字增益 + 限幅，替代旧版 gain_controller1 */
+    cfg.gain_controller2.enabled = enable_agc != 0;
+    cfg.gain_controller2.adaptive_digital.enabled = enable_agc != 0;
     cfg.high_pass_filter.enabled = enable_ns != 0;
     ref->get()->ApplyConfig(cfg);
     apm_ = ref;

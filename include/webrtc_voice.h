@@ -55,7 +55,7 @@ typedef struct {
     const char* turn_url;        /* 留空走 host 直连；填 "turn:..." 启用 */
     const char* turn_user;
     const char* turn_pass;
-    int         codec_priority;  /* 0=Opus 1=G711 */
+    int         codec_priority;  /* 0=Opus（当前仅支持）；1=G711 未实现，init 返回 VC_ERR_NOT_SUPPORTED */
     int         enable_aec;      /* 回声消除 */
     int         enable_ns;       /* 噪声抑制 */
     int         enable_agc;      /* 自动增益 */
@@ -137,7 +137,8 @@ enum VCAudioDeviceEvent {
     VC_DEV_CAPTURE_LOST = 0, /* 采集设备丢失 */
     VC_DEV_RENDER_LOST,      /* 播放设备丢失 */
     VC_DEV_SWITCHED,         /* 默认设备切换 */
-    VC_DEV_RECOVERED         /* 设备恢复 */
+    VC_DEV_RECOVERED,        /* 设备恢复 */
+    VC_DEV_UNAVAILABLE       /* 初始打开失败/当前无可用设备（此后通话将以 VC_ERR_MEDIA_DEVICE_OPEN 失败） */
 };
 typedef enum VCAudioDeviceEvent VCAudioDeviceEvent;
 
@@ -215,7 +216,10 @@ typedef void (*VCLogCallback)(int level, const char* msg, void* ud);
 
 VC_API VCEngine* vc_engine_create(const VCConfig* cfg);
 VC_API int       vc_engine_init(VCEngine* e, const VCCallbacks* cb);
-VC_API void      vc_engine_destroy(VCEngine* e); /* 传 NULL 安全；内部停止所有线程并回收资源 */
+/* 传 NULL 安全；内部停止所有线程并回收资源。
+ * 并发约束：调用 destroy 前，调用方必须保证没有其他线程正在调用同一引擎的 API
+ * （包括正在执行的回调）。库不提供"边用边销毁"的引用计数保护。 */
+VC_API void      vc_engine_destroy(VCEngine* e);
 VC_API const char* vc_version(void);
 
 /* ==========================================================================
@@ -231,8 +235,26 @@ VC_API const char* vc_error_string(int code);
 VC_API int vc_make_call(VCEngine* e, const char* peer_id, VCCallHandle* out);
 VC_API int vc_answer(VCEngine* e, VCCallHandle call);
 VC_API int vc_hangup(VCEngine* e, VCCallHandle call, int reason);
+/* 本端判定当前通话失败（对端 busy/reject、信令层错误等）：
+ * 不发送 hangup，直接触发 on_call_failed(reason) -> CLOSED，并释放媒体/传输。
+ * reason 使用 VCError 错误码；call 必须为当前通话。 */
+VC_API int vc_fail_call(VCEngine* e, VCCallHandle call, int reason);
 VC_API int vc_set_mute(VCEngine* e, VCCallHandle call, int mute);
 VC_API int vc_set_volume(VCEngine* e, int level); /* 播放音量 0-100 */
+
+/* ==========================================================================
+ * 音频设备自检（self-test）—— 通过本地环回验证麦克风与扬声器是否正常接入，
+ * 服务于通话前/故障排查；链路为 采集 -> APM -> 播放，不经编码与网络。
+ * 采集 -> APM -> 播放，不经信令/网络/编解码；与通话互斥：
+ * 通话进行中调用返回 VC_ERR_INVALID_STATE，自检期间发起/接入通话同样被拒。
+ * 自检强制关闭 AEC（否则扬声器声音会被消除），NS/AGC 由参数控制。
+ * 设备打开失败返回 VC_ERR_MEDIA_DEVICE_OPEN。
+ * ========================================================================== */
+
+VC_API int vc_start_selftest(VCEngine* e, int enable_ns, int enable_agc);
+VC_API int vc_stop_selftest(VCEngine* e); /* 幂等 */
+/* 采集/播放电平 0-9（可传 NULL 忽略其一）；未在自检返回 VC_ERR_INVALID_STATE */
+VC_API int vc_get_audio_levels(VCEngine* e, int* capture_level, int* render_level);
 
 /* ==========================================================================
  * 信令注入（关键扩展点）
@@ -240,6 +262,10 @@ VC_API int vc_set_volume(VCEngine* e, int level); /* 播放音量 0-100 */
  * ========================================================================== */
 
 VC_API int vc_set_signaling(VCEngine* e, const VCSignaling* sig);
+
+/* 追加接口（只增不改）：由信令适配器上报与信令服务器的连接状态，
+ * 触发 on_signaling_conn(connected)。1=已连接，0=已断开。 */
+VC_API int vc_set_signaling_connected(VCEngine* e, int connected);
 
 /* 通话建立过程中的对端 SDP / ICE 喂入（主叫收到 answer 等） */
 VC_API int vc_on_remote_sdp(VCEngine* e, VCCallHandle call, const char* sdp);
@@ -258,9 +284,11 @@ VC_API int vc_on_incoming_call(VCEngine* e, const char* peer_id, const char* sdp
 
 VC_API int vc_get_stats(VCEngine* e, VCCallHandle call, VCNetStats* out);
 
+/* 日志配置为进程级全局（单例），句柄参数仅保留签名兼容；多引擎共享同一套配置。
+ * 回调在锁外调用且带重入保护；日志文件存活到进程退出或再次以 NULL 关闭。 */
 VC_API int vc_set_log_level(VCEngine* e, int level);      /* VCLogLevel */
 VC_API int vc_set_log_callback(VCEngine* e, VCLogCallback cb, void* ud);
-VC_API int vc_set_log_file(VCEngine* e, const char* path); /* 可选，落盘 */
+VC_API int vc_set_log_file(VCEngine* e, const char* path); /* path=NULL 关闭落盘 */
 
 #ifdef __cplusplus
 } /* extern "C" */

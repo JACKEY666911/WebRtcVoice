@@ -14,13 +14,14 @@ namespace vc {
  *
  * 序号以"帧"为单位：一个 20ms RTP 包含 2 个 10ms 帧，
  * 帧序号 = 扩展后的 32 位 RTP 序号 * 2 + frame_index(0/1)。
+ *
+ * 实时播放不能停顿：缺帧时由调用方输出**一帧** PLC 并立即推进，迟到帧丢弃。
+ * 若在缺帧处等待多个 Pop，会连续输出多帧 PLC 而只推进一帧，造成时间轴漂移与拉伸杂音。
  */
 class JitterBuffer {
 public:
-    /* capacity 会自动上调为 2 的幂；prebuffer_frames 为起播前需缓存的帧数；
-     * max_wait_frames 为缺帧时最多等待的 Pop 次数（每次 10ms），超时跳过。 */
-    explicit JitterBuffer(std::size_t capacity = 64, int prebuffer_frames = 3,
-                          int max_wait_frames = 5);
+    /* capacity 会自动上调为 2 的幂；prebuffer_frames 为起播前需缓存的帧数。 */
+    explicit JitterBuffer(std::size_t capacity = 64, int prebuffer_frames = 3);
 
     JitterBuffer(const JitterBuffer&) = delete;
     JitterBuffer& operator=(const JitterBuffer&) = delete;
@@ -49,8 +50,6 @@ private:
     uint32_t next_seq_ = 0; /* 下一个待输出的帧序号（32 位扩展） */
     int buffered_ = 0;
     int prebuffer_ = 3;
-    int max_wait_ = 5;
-    int wait_ = 0; /* 当前缺帧已等待的 Pop 次数 */
     bool started_ = false;
     bool playing_ = false; /* 已过预缓冲并开始输出，此后不再因队列变浅而拒绝 */
 

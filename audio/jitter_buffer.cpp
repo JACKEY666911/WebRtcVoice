@@ -16,11 +16,10 @@ std::size_t NormCap(std::size_t cap) {
 
 } // namespace
 
-JitterBuffer::JitterBuffer(std::size_t capacity, int prebuffer_frames, int max_wait_frames) {
+JitterBuffer::JitterBuffer(std::size_t capacity, int prebuffer_frames) {
     (void)NormCap(capacity); /* 槽位固定为 kMaxSlots，取模用 mask_，容量参数仅保留接口兼容 */
     mask_ = kMaxSlots - 1;
     prebuffer_ = prebuffer_frames > 0 ? prebuffer_frames : 1;
-    max_wait_ = max_wait_frames > 0 ? max_wait_frames : 1;
     Reset();
 }
 
@@ -78,15 +77,12 @@ bool JitterBuffer::Pop(AudioFrame& frame) {
         slot.used = false;
         next_seq_++;
         buffered_--;
-        wait_ = 0;
         return true;
     }
 
-    /* 缺帧：最多等待 max_wait_ 次 Pop（每次 10ms），超时跳过，避免永久卡死 */
-    if (++wait_ >= max_wait_) {
-        next_seq_++;
-        wait_ = 0;
-    }
+    /* 缺帧：实时播放不能停顿，立即推进一帧，由调用方输出一帧 PLC。
+     * 迟到帧到达时序号已落后，会在 Push 中丢弃；重排容忍度由预缓冲提供。 */
+    next_seq_++;
     return false;
 }
 
@@ -96,7 +92,6 @@ void JitterBuffer::Reset() {
     }
     next_seq_ = 0;
     buffered_ = 0;
-    wait_ = 0;
     started_ = false;
     playing_ = false;
     last_raw_ = 0;

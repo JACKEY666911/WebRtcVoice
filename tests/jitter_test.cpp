@@ -36,7 +36,7 @@ void PushPair(vc::JitterBuffer& jb, uint16_t seq, int16_t base) {
 
 /* 乱序到达仍按序号输出 */
 void TestReorder() {
-    vc::JitterBuffer jb(64, 3, 5);
+    vc::JitterBuffer jb(64, 3);
     PushPair(jb, 1, 10);
     PushPair(jb, 3, 30);
     PushPair(jb, 2, 20);
@@ -52,7 +52,7 @@ void TestReorder() {
 
 /* 重复包只播一次 */
 void TestDedup() {
-    vc::JitterBuffer jb(64, 2, 5);
+    vc::JitterBuffer jb(64, 2);
     PushPair(jb, 1, 10);
     PushPair(jb, 1, 90); /* 重复序号，内容不同也应被丢弃 */
     vc::AudioFrame f;
@@ -63,7 +63,7 @@ void TestDedup() {
 
 /* 未达预缓冲不出声 */
 void TestPrebuffer() {
-    vc::JitterBuffer jb(64, 3, 5);
+    vc::JitterBuffer jb(64, 3);
     vc::AudioFrame f;
     CHECK(!jb.Pop(f)); /* 无数据 */
     PushPair(jb, 1, 10); /* 仅 2 帧，未达 3 */
@@ -72,9 +72,9 @@ void TestPrebuffer() {
     CHECK(jb.Pop(f) && f.data[0] == 10);
 }
 
-/* 缺包等待超时后跳过，后续帧仍能输出 */
+/* 缺包时每个 10ms 帧只跳过一次，不连续输出多帧 PLC；后续帧仍能输出 */
 void TestLossSkip() {
-    vc::JitterBuffer jb(64, 1, 3);
+    vc::JitterBuffer jb(64, 1);
     PushPair(jb, 1, 10);
     vc::AudioFrame f;
     CHECK(jb.Pop(f) && f.data[0] == 10);
@@ -82,21 +82,24 @@ void TestLossSkip() {
 
     /* seq 2 丢失，直接推 seq 3 */
     PushPair(jb, 3, 30);
-    int tries = 0;
+    int misses = 0;
     bool got = false;
-    while (tries++ < 20) {
+    for (int i = 0; i < 10; ++i) {
         if (jb.Pop(f)) {
             got = true;
             break;
         }
+        ++misses;
     }
     CHECK(got);
     CHECK(f.data[0] == 30);
+    /* 一个 20ms 包缺失 = 两帧，应恰好两次 Pop 未取到帧 */
+    CHECK(misses == 2);
 }
 
 /* 16 位序号回绕后仍保持顺序 */
 void TestWrap() {
-    vc::JitterBuffer jb(64, 1, 5);
+    vc::JitterBuffer jb(64, 1);
     PushPair(jb, 65534, 10);
     PushPair(jb, 65535, 30);
     PushPair(jb, 0, 50);

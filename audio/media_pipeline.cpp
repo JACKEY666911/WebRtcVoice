@@ -179,8 +179,7 @@ void MediaPipeline::WorkerLoop() {
                 (++apm_capture_fail_ == 1 || apm_capture_fail_ % 500 == 0)) {
                 VC_LOGW("APM capture processing failed (%u times)", apm_capture_fail_);
             }
-            local_level_.store(LevelOf(f.data, AudioFrame::kSamplesPerFrame),
-                               std::memory_order_relaxed);
+            local_level_.store(LevelOf(f.data, f.samples), std::memory_order_relaxed);
             if (transport_ == nullptr) {
                 /* 本地自检：采集帧直接进播放队列，不经编码/网络 */
                 selftest_queue_.TryPush(f);
@@ -231,16 +230,19 @@ void MediaPipeline::SendFramePair(const int16_t* /*unused*/) {
     if (transport_ == nullptr) {
         return;
     }
-    int16_t pcm20[AudioFrame::kSamplesPerFrame * 2];
-    std::memcpy(pcm20, pair_[0].data, sizeof(pair_[0].data));
-    std::memcpy(pcm20 + AudioFrame::kSamplesPerFrame, pair_[1].data, sizeof(pair_[1].data));
+    const int n0 = pair_[0].samples;
+    const int n1 = pair_[1].samples;
+    const int pcm_samples = n0 + n1;
+    int16_t pcm20[AudioFrame::kMaxSamplesPerFrame * 2];
+    std::memcpy(pcm20, pair_[0].data, static_cast<size_t>(n0) * sizeof(int16_t));
+    std::memcpy(pcm20 + n0, pair_[1].data, static_cast<size_t>(n1) * sizeof(int16_t));
 
     uint8_t opus[1275];
     const uint32_t ts = timestamp_;
-    /* 时间戳按采集节奏无条件前进：编码/发送失败也不能停，否则后续包
-     * 与真实播放时间错位，接收端抖动缓冲与 PLC 会异常 */
-    timestamp_ += AudioFrame::kSamplesPerFrame * 2; /* 20ms @48kHz */
-    const int n = encoder_.Encode(pcm20, AudioFrame::kSamplesPerFrame * 2, opus, sizeof(opus));
+    /* RTP 时间戳按 48k 时钟推进（20ms = 960），与内部 PCM 采样率无关；
+     * 编码/发送失败也不能停，否则后续包与真实播放时间错位 */
+    timestamp_ += RtpPacket::kClockRate / 50;
+    const int n = encoder_.Encode(pcm20, pcm_samples, opus, sizeof(opus));
     if (n <= 0) {
         return; /* 无 opus 或编码失败 */
     }
@@ -291,6 +293,8 @@ void MediaPipeline::DrainRx() {
                 std::memset(f.data + cnt, 0,
                             (AudioFrame::kSamplesPerFrame - cnt) * sizeof(int16_t));
             }
+            f.sample_rate_hz = AudioFrame::kSampleRate;
+            f.samples = AudioFrame::kSamplesPerFrame;
             jitter_.Push(pkt.seq, frame_index++, f); /* 按 RTP 序号重排 */
             off += AudioFrame::kSamplesPerFrame;
         }
@@ -308,6 +312,8 @@ void MediaPipeline::PumpPlayout() {
         got = selftest_queue_.TryPop(f);
         if (!got) {
             std::memset(f.data, 0, sizeof(f.data));
+            f.sample_rate_hz = AudioFrame::kSampleRate;
+            f.samples = AudioFrame::kSamplesPerFrame;
         }
     } else {
         got = jitter_.Pop(f);
@@ -317,22 +323,23 @@ void MediaPipeline::PumpPlayout() {
             if (n <= 0) {
                 std::memset(f.data, 0, sizeof(f.data));
             }
+            f.sample_rate_hz = AudioFrame::kSampleRate;
+            f.samples = AudioFrame::kSamplesPerFrame;
         }
     }
     /* 远端电平 */
-    remote_level_.store(LevelOf(f.data, AudioFrame::kSamplesPerFrame),
-                        std::memory_order_relaxed);
+    remote_level_.store(LevelOf(f.data, f.samples), std::memory_order_relaxed);
     /* 播放音量（0-100）：本帧内线性过渡，避免调音量时的突变咔哒声 */
     const int vol = volume_.load(std::memory_order_relaxed);
     if (vol != applied_volume_) {
         const int from = applied_volume_;
-        for (int i = 0; i < AudioFrame::kSamplesPerFrame; i++) {
-            const int g = from + (vol - from) * i / AudioFrame::kSamplesPerFrame;
+        for (int i = 0; i < f.samples; i++) {
+            const int g = from + (vol - from) * i / f.samples;
             f.data[i] = static_cast<int16_t>((f.data[i] * g) / 100);
         }
         applied_volume_ = vol;
     } else if (vol != 100) {
-        for (int i = 0; i < AudioFrame::kSamplesPerFrame; i++) {
+        for (int i = 0; i < f.samples; i++) {
             f.data[i] = static_cast<int16_t>((f.data[i] * vol) / 100);
         }
     }

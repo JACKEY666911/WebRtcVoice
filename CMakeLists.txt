@@ -124,6 +124,7 @@ set(VC_SOURCES
     audio/opus_wrapper.cpp
     audio/jitter_buffer.cpp
     audio/media_pipeline.cpp
+    audio/pcm_resampler.cpp
     transport/rtc_transport.cpp
     transport/rtp_packet.cpp
     signaling/signaling_adapter_ws.cpp
@@ -276,6 +277,7 @@ if(WEBRTCVOICE_BUILD_TESTS)
     add_executable(vc_device_test
         tests/device_test.cpp
         ${VC_DEVICE_TEST_SRC}
+        audio/pcm_resampler.cpp
         audio/opus_wrapper.cpp
         common/logger.cpp)
     target_include_directories(vc_device_test PRIVATE
@@ -359,6 +361,17 @@ if(WEBRTCVOICE_BUILD_TESTS)
         target_compile_options(vc_jitter_test PRIVATE /utf-8)
     endif()
     add_test(NAME jitter COMMAND vc_jitter_test)
+
+    # 设备边界采样率转换：16k/32k/48k 双向
+    add_executable(vc_resampler_test
+        tests/resampler_test.cpp
+        audio/pcm_resampler.cpp)
+    target_include_directories(vc_resampler_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    if(MSVC)
+        target_compile_options(vc_resampler_test PRIVATE /W4 /utf-8)
+    endif()
+    add_test(NAME resampler COMMAND vc_resampler_test)
 
     # RTP 头完整解析：CSRC/扩展/padding/动态 PT/RTCP 识别
     add_executable(vc_rtp_header_test

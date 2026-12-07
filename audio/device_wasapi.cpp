@@ -1,8 +1,10 @@
 // Windows 音频设备层（WASAPI 共享模式）
 //
-//   - 共享模式初始化采集/渲染客户端，目标 48kHz / 单声道 / 10ms 帧；
-//     设备 mix format 为 float32/多声道时做下混与格式转换（不做重采样，
-//     非 48kHz 端点直接失败并上报）；
+//   - 共享模式初始化采集/渲染客户端，目标 10ms 帧；
+//     采集对 16k/32k 端点按原生采样率打开（头戴耳机常见 16k 单声道），
+//     再由采集线程重采样到 48k；48k 端点优先单声道/16-bit，不支持时由
+//     Windows 引擎自动重采样；播放对 16k/32k 端点按原生率打开并从 48k 降采样；
+//     mix format 为 float32/多声道时做格式转换与下混；
 //   - 采集线程以 AudioCaptureCallback 上抛帧（音频线程，无锁、无分配）；
 //   - 播放消费 PushRenderFrame 的无锁队列，欠载补静音；
 //   - 使用 eCommunications 角色选取通信默认设备；
@@ -14,6 +16,7 @@
 
 #if defined(_WIN32)
 
+#include "audio/pcm_resampler.h"
 #include "common/logger.h"
 #include "common/spsc_queue.h"
 
@@ -157,13 +160,55 @@ public:
     }
 
     int InitCapture() override {
-        return OpenEndpoint(eCapture, &cap_client_, &cap_client2_, &cap_format_,
-                            &cap_buf_frames_);
+        const int rc = OpenEndpoint(eCapture, &cap_client_, &cap_client2_, &cap_format_,
+                                    &cap_buf_frames_);
+        if (rc != VC_OK) {
+            return rc;
+        }
+        cap_rate_ = static_cast<int>(cap_format_->nSamplesPerSec);
+        cap_period_frames_ = cap_rate_ / 100;
+        if (cap_rate_ != AudioFrame::kSampleRate) {
+            const int rc2 = cap_resampler_.Init(cap_rate_, AudioFrame::kSampleRate);
+            if (rc2 != VC_OK) {
+                VC_LOGE("WASAPI capture: unsupported native rate %d", cap_rate_);
+                ReleaseCaptureEndpoint();
+                return rc2;
+            }
+            cap_resample_ = true;
+        } else {
+            cap_resample_ = false;
+        }
+        VC_LOGI("WASAPI capture format: %d Hz, %d ch, %u-bit%s", cap_rate_,
+                static_cast<int>(cap_format_->nChannels),
+                static_cast<unsigned>(cap_format_->wBitsPerSample),
+                cap_resample_ ? ", resampling to 48000" : "");
+        return VC_OK;
     }
 
     int InitRender() override {
-        return OpenEndpoint(eRender, &play_client_, &play_client2_, &play_format_,
-                            &play_buf_frames_);
+        const int rc = OpenEndpoint(eRender, &play_client_, &play_client2_, &play_format_,
+                                    &play_buf_frames_);
+        if (rc != VC_OK) {
+            return rc;
+        }
+        play_rate_ = static_cast<int>(play_format_->nSamplesPerSec);
+        play_period_frames_ = play_rate_ / 100;
+        if (play_rate_ != AudioFrame::kSampleRate) {
+            const int rc2 = play_resampler_.Init(AudioFrame::kSampleRate, play_rate_);
+            if (rc2 != VC_OK) {
+                VC_LOGE("WASAPI render: unsupported native rate %d", play_rate_);
+                ReleaseRenderEndpoint();
+                return rc2;
+            }
+            play_resample_ = true;
+        } else {
+            play_resample_ = false;
+        }
+        VC_LOGI("WASAPI render format: %d Hz, %d ch, %u-bit%s", play_rate_,
+                static_cast<int>(play_format_->nChannels),
+                static_cast<unsigned>(play_format_->wBitsPerSample),
+                play_resample_ ? ", resampling from 48000" : "");
+        return VC_OK;
     }
 
     int StartCapture(AudioCaptureCallback cb, void* ud) override {
@@ -417,9 +462,6 @@ private:
         ac->GetDevicePeriod(&hns, nullptr); /* 方法名是 GetDevicePeriod（输出参数才叫 phnsDefaultDevicePeriod） */
 
         const char* flow_name = flow == eCapture ? "capture" : "render";
-        /* 48k 目标格式：先单声道，失败再试立体声（下游支持单<->双声道转换）。
-         * WAVEFORMATEXTENSIBLE 的 wValidBitsPerSample 与 dwChannelMask 必须有效，
-         * 否则部分驱动的 AUTOCONVERTPCM 会以 E_INVALIDARG/UNSUPPORTED 拒绝。 */
         const int cand_ch[2] = {1, 2};
         const DWORD cand_mask[2] = {SPEAKER_FRONT_CENTER,
                                     SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT};
@@ -431,25 +473,73 @@ private:
         bool initialized = false;
         HRESULT hr = S_OK;
 
-        for (int ci = 0; ci < 2 && use == nullptr; ++ci) {
-            WAVEFORMATEXTENSIBLE target;
-            std::memset(&target, 0, sizeof(target));
-            target.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
-            target.Format.nChannels = static_cast<WORD>(cand_ch[ci]);
-            target.Format.nSamplesPerSec = AudioFrame::kSampleRate;
-            target.Format.wBitsPerSample = 16;
-            target.Format.nBlockAlign = static_cast<WORD>(2 * cand_ch[ci]);
-            target.Format.nAvgBytesPerSec = AudioFrame::kSampleRate * 2 * cand_ch[ci];
-            target.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
-            target.Samples.wValidBitsPerSample = 16;
-            target.dwChannelMask = cand_mask[ci];
-            target.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
+        /* 构造 16-bit PCM 目标格式；wValidBitsPerSample 与 dwChannelMask 必须有效，
+         * 否则部分驱动的 AUTOCONVERTPCM 会以 E_INVALIDARG/UNSUPPORTED 拒绝。 */
+        auto build_target = [&](int rate, int channels) {
+            std::memset(&chosen, 0, sizeof(chosen));
+            chosen.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+            chosen.Format.nChannels = static_cast<WORD>(channels);
+            chosen.Format.nSamplesPerSec = static_cast<DWORD>(rate);
+            chosen.Format.wBitsPerSample = 16;
+            chosen.Format.nBlockAlign = static_cast<WORD>(2 * channels);
+            chosen.Format.nAvgBytesPerSec = static_cast<DWORD>(rate * 2 * channels);
+            chosen.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+            chosen.Samples.wValidBitsPerSample = 16;
+            chosen.dwChannelMask = (channels == 1) ? cand_mask[0] : cand_mask[1];
+            chosen.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
+        };
 
+        /* 采集：16k/32k 端点（头戴耳机常见 16k 单声道）优先按原生采样率打开，
+         * 避免被强制 48k 时驱动拒绝；原生格式同样优先单声道、16-bit。
+         * 48k 端点继续走下面的 48k 单声道/立体声路径，避免直接取多声道 mix。 */
+        if (flow == eCapture) {
+            WAVEFORMATEX* mix = nullptr;
+            if (SUCCEEDED(ac->GetMixFormat(&mix)) && mix != nullptr) {
+                const int mix_rate = static_cast<int>(mix->nSamplesPerSec);
+                if (mix_rate == 32000 || mix_rate == 16000) {
+                    for (int ci = 0; ci < 2 && use == nullptr; ++ci) {
+                        build_target(mix_rate, cand_ch[ci]);
+                        WAVEFORMATEX* closest = nullptr;
+                        const HRESULT hrSup =
+                            ac->IsFormatSupported(AUDCLNT_SHAREMODE_SHARED, &chosen.Format,
+                                                  &closest);
+                        if (hrSup == S_OK) {
+                            use = &chosen.Format;
+                        }
+                        if (closest != nullptr) {
+                            CoTaskMemFree(closest);
+                        }
+                    }
+                    if (use == nullptr) {
+                        /* 端点只接受自己的 mix format（如 float32 立体声）：
+                         * 原样打开，采集线程已有格式转换与下混。 */
+                        hr = ac->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, hns * 4, 0, mix,
+                                            nullptr);
+                        if (SUCCEEDED(hr)) {
+                            use = mix;
+                            use_owned = true;
+                            initialized = true;
+                        }
+                    }
+                    if (use != nullptr) {
+                        VC_LOGI("WASAPI capture: native %d Hz (%s)", mix_rate,
+                                use_owned ? "mix format" : "S16 mono/stereo");
+                    }
+                }
+                if (!use_owned) {
+                    CoTaskMemFree(mix);
+                }
+            }
+        }
+
+        /* 播放固定 48k；采集在原生率不可用时也退回 48k：
+         * 原生不支持时让 Windows 音频引擎（AUTOCONVERTPCM）自动重采样。 */
+        for (int ci = 0; ci < 2 && use == nullptr; ++ci) {
+            build_target(AudioFrame::kSampleRate, cand_ch[ci]);
             WAVEFORMATEX* closest = nullptr;
             const HRESULT hrSup =
-                ac->IsFormatSupported(AUDCLNT_SHAREMODE_SHARED, &target.Format, &closest);
+                ac->IsFormatSupported(AUDCLNT_SHAREMODE_SHARED, &chosen.Format, &closest);
             if (hrSup == S_OK) {
-                chosen = target;
                 use = &chosen.Format;
                 if (closest != nullptr) {
                     CoTaskMemFree(closest);
@@ -457,14 +547,11 @@ private:
                 break;
             }
 
-            /* 端点不是 48k（蓝牙 HFP 16k、A2DP 44.1k 等）：仍按 48k 请求，
-             * 让 Windows 音频引擎（AUTOCONVERTPCM）自动重采样。 */
             const DWORD conv_flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
                                      AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
             hr = ac->Initialize(AUDCLNT_SHAREMODE_SHARED, conv_flags, hns * 4, 0,
-                                &target.Format, nullptr);
+                                &chosen.Format, nullptr);
             if (SUCCEEDED(hr)) {
-                chosen = target;
                 use = &chosen.Format;
                 initialized = true;
                 VC_LOGI("WASAPI %s: engine resampling to 48000 (device mix %lu Hz, %d ch)",
@@ -479,28 +566,65 @@ private:
             }
             VC_LOGW("WASAPI %s: autoconvert 48k/%dch failed: 0x%08lX", flow_name, cand_ch[ci],
                     static_cast<unsigned long>(hr));
-            if (ci == 1 && closest != nullptr) {
-                /* 两次自动转换都失败：退回设备 mix format（随后会因非 48k 明确报错） */
-                use = closest;
-                use_owned = true;
-            } else if (closest != nullptr) {
+            if (closest != nullptr) {
                 CoTaskMemFree(closest);
+            }
+        }
+
+        /* 兜底：显式按 32k/16k 打开（部分 16k HFP 端点拒绝 48k 自动转换） */
+        if (use == nullptr) {
+            const int fallback_rates[2] = {32000, 16000};
+            for (int ri = 0; ri < 2 && use == nullptr; ++ri) {
+                for (int ci = 0; ci < 2 && use == nullptr; ++ci) {
+                    build_target(fallback_rates[ri], cand_ch[ci]);
+                    hr = ac->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, hns * 4, 0,
+                                        &chosen.Format, nullptr);
+                    if (SUCCEEDED(hr)) {
+                        use = &chosen.Format;
+                        initialized = true;
+                        VC_LOGI("WASAPI %s: native %d Hz / %d ch", flow_name,
+                                fallback_rates[ri], cand_ch[ci]);
+                    }
+                }
+            }
+        }
+
+        /* 最终兜底：端点只接受自己的 mix format（如 float32 立体声）时原样打开 */
+        if (use == nullptr) {
+            WAVEFORMATEX* mix = nullptr;
+            if (SUCCEEDED(ac->GetMixFormat(&mix)) && mix != nullptr) {
+                const int mix_rate = static_cast<int>(mix->nSamplesPerSec);
+                if (mix_rate == 48000 || mix_rate == 32000 || mix_rate == 16000) {
+                    hr = ac->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, hns * 4, 0, mix,
+                                        nullptr);
+                    if (SUCCEEDED(hr)) {
+                        use = mix;
+                        use_owned = true;
+                        initialized = true;
+                        VC_LOGI("WASAPI %s: native mix format %d Hz", flow_name, mix_rate);
+                    }
+                }
+                if (!use_owned) {
+                    CoTaskMemFree(mix);
+                }
             }
         }
 
         if (use == nullptr) {
             ac->Release();
-            VC_LOGE("WASAPI %s: no usable 48k format (mono/stereo rejected)", flow_name);
+            VC_LOGE("WASAPI %s: no usable format (48k/32k/16k rejected)", flow_name);
             return VC_ERR_MEDIA_DEVICE_OPEN;
         }
-        if (use->nSamplesPerSec != AudioFrame::kSampleRate) {
-            const DWORD got_rate = use->nSamplesPerSec;
+
+        const int chosen_rate = static_cast<int>(use->nSamplesPerSec);
+        const bool rate_ok = (chosen_rate == 48000 || chosen_rate == 32000 ||
+                              chosen_rate == 16000);
+        if (!rate_ok) {
             if (use_owned) {
                 CoTaskMemFree(use);
             }
             ac->Release();
-            VC_LOGE("WASAPI endpoint rate %lu != 48000 (%s), auto-resample unavailable",
-                    static_cast<unsigned long>(got_rate), flow_name);
+            VC_LOGE("WASAPI %s: unsupported endpoint rate %d", flow_name, chosen_rate);
             return VC_ERR_MEDIA_DEVICE_OPEN;
         }
 
@@ -601,6 +725,7 @@ private:
         const SampleFormat fmt = SampleFormatOf(wf);
         const UINT32 bytes_per_sample = BytesPerSample(wf);
         const UINT32 bytes_per_frame = bytes_per_sample * static_cast<UINT32>(ch);
+        const int native_period = cap_period_frames_;
         int carry = 0;
         int consecutive_fail = 0;
 
@@ -639,10 +764,17 @@ private:
                             }
                             acc /= ch;
                         }
-                        frame_buf_[carry++] = static_cast<int16_t>(acc * 32767.0f);
-                        if (carry == kFrames) {
+                        raw_buf_[carry++] = static_cast<int16_t>(acc * 32767.0f);
+                        if (carry == native_period) {
                             AudioFrame f;
-                            std::memcpy(f.data, frame_buf_, sizeof(f.data));
+                            f.sample_rate_hz = AudioFrame::kSampleRate;
+                            f.samples = AudioFrame::kSamplesPerFrame;
+                            if (cap_resample_) {
+                                cap_resampler_.Process(raw_buf_, native_period, f.data);
+                            } else {
+                                std::memcpy(f.data, raw_buf_,
+                                            static_cast<size_t>(f.samples) * sizeof(int16_t));
+                            }
                             if (cap_cb_) {
                                 cap_cb_(f, cap_ud_);
                             }
@@ -665,6 +797,7 @@ private:
             return;
         }
         const UINT32 buf = play_buf_frames_;
+        const int period = play_period_frames_;
         int consecutive_fail = 0;
 
         while (running_.load(std::memory_order_relaxed) &&
@@ -682,20 +815,30 @@ private:
             }
             consecutive_fail = 0;
             UINT32 available = buf > padding ? buf - padding : 0;
-            while (available >= static_cast<UINT32>(kFrames) &&
+            while (available >= static_cast<UINT32>(period) &&
                    running_.load(std::memory_order_relaxed) &&
                    !play_stop_.load(std::memory_order_relaxed)) {
                 AudioFrame f;
                 if (!render_queue_.TryPop(f)) {
                     std::memset(f.data, 0, sizeof(f.data)); /* 欠载补静音 */
+                    f.sample_rate_hz = AudioFrame::kSampleRate;
+                    f.samples = AudioFrame::kSamplesPerFrame;
                 }
                 BYTE* dst = nullptr;
-                if (FAILED(rc->GetBuffer(kFrames, &dst))) {
+                if (FAILED(rc->GetBuffer(static_cast<UINT32>(period), &dst))) {
                     break;
                 }
-                ConvertFromMono16(f.data, dst, kFrames, play_format_);
-                rc->ReleaseBuffer(kFrames, 0);
-                available -= static_cast<UINT32>(kFrames);
+                int16_t resampled[kFrames];
+                const int16_t* pcm = f.data;
+                if (play_resample_) {
+                    const int in_samples =
+                        f.samples > 0 ? f.samples : AudioFrame::kSamplesPerFrame;
+                    play_resampler_.Process(f.data, in_samples, resampled);
+                    pcm = resampled;
+                }
+                ConvertFromMono16(pcm, dst, static_cast<UINT32>(period), play_format_);
+                rc->ReleaseBuffer(static_cast<UINT32>(period), 0);
+                available -= static_cast<UINT32>(period);
             }
         }
     }
@@ -730,7 +873,16 @@ private:
     SpscQueue<AudioFrame> render_queue_{64};
 
     /* 采集线程残帧缓冲（栈上，无堆分配） */
-    int16_t frame_buf_[kFrames] = {0};
+    int16_t raw_buf_[kFrames] = {0};
+    PcmResampler cap_resampler_;
+    int cap_rate_ = AudioFrame::kSampleRate;
+    int cap_period_frames_ = kFrames;
+    bool cap_resample_ = false;
+
+    PcmResampler play_resampler_;
+    int play_rate_ = AudioFrame::kSampleRate;
+    int play_period_frames_ = kFrames;
+    bool play_resample_ = false;
 };
 
 } // namespace

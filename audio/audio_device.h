@@ -7,13 +7,19 @@
 
 namespace vc {
 
-// 10ms PCM 帧（10ms 处理帧，Opus 按 20ms 打包发送）
+// 10ms PCM 帧。
+// 管线内部固定使用 48k/单声道，但帧结构携带实际采样率与有效采样数，
+// 便于设备边界按原生采样率（16k/32k/48k）传递和转换。
 struct AudioFrame {
-    static constexpr int kSampleRate = 48000;
+    static constexpr int kSampleRate = 48000; /* 管线内部采样率 */
     static constexpr int kChannels = 1;
     static constexpr int kSamplesPerFrame = kSampleRate / 100; /* 10ms -> 480 采样 */
+    static constexpr int kMaxSamplesPerFrame = kSamplesPerFrame;
 
-    int16_t data[kSamplesPerFrame] = {0};
+    int sample_rate_hz = kSampleRate; /* 本帧实际采样率 */
+    int samples = kSamplesPerFrame;   /* 本帧有效采样数 */
+
+    int16_t data[kMaxSamplesPerFrame] = {0};
 };
 
 // 采集回调：运行在音频线程，禁止阻塞 / 禁止内存分配

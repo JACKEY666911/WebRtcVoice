@@ -61,7 +61,7 @@ int ApmWrapper::ProcessCapture(AudioFrame& frame) {
     if (ref == nullptr || ref->get() == nullptr) {
         return VC_ERR_INTERNAL;
     }
-    const webrtc::StreamConfig sc(AudioFrame::kSampleRate,
+    const webrtc::StreamConfig sc(frame.sample_rate_hz,
                                   static_cast<size_t>(AudioFrame::kChannels));
     const int rc = ref->get()->ProcessStream(frame.data, sc, sc, frame.data);
     return rc == 0 ? VC_OK : VC_ERR_MEDIA_APM;
@@ -75,7 +75,7 @@ int ApmWrapper::ProcessRender(const AudioFrame& frame) {
     if (ref == nullptr || ref->get() == nullptr) {
         return VC_ERR_INTERNAL;
     }
-    const webrtc::StreamConfig sc(AudioFrame::kSampleRate,
+    const webrtc::StreamConfig sc(frame.sample_rate_hz,
                                   static_cast<size_t>(AudioFrame::kChannels));
     /* 反向流仅用于 AEC 参考，输出丢弃 */
     const int rc = ref->get()->ProcessReverseStream(frame.data, sc, sc, nullptr);

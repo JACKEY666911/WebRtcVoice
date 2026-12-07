@@ -1,7 +1,7 @@
 /*
  * playout_pacing_test.cpp —— 播放节拍（假设备 + 虚拟时钟）回归测试
  *
- * 审计报告 P0：旧 WorkerLoop 每轮无条件 PumpPlayout，有采集帧时不 sleep，
+ * 回归背景：旧 WorkerLoop 每轮无条件 PumpPlayout，有采集帧时不 sleep，
  * 导致 10ms 内泵入 2~3 帧（200~300 帧/秒），渲染队列迅速填满，
  * 造成约 640ms 固定延迟与 AEC 参考错位。
  *

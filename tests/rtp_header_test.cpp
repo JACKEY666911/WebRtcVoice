@@ -1,5 +1,5 @@
 /*
- * rtp_header_test.cpp —— RTP 头完整解析（审计 P1-1）
+ * rtp_header_test.cpp —— RTP 头完整解析
  *
  * 覆盖：CSRC(CC)、头部扩展(X)、padding(P)、动态 PT、截断/越界拒绝、RTCP 识别。
  */

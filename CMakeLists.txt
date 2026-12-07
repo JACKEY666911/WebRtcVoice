@@ -63,7 +63,7 @@ if(NOT nlohmann_json_FOUND)
     endif()
 endif()
 
-# webrtc-audio-processing 预编译产物（规格 9.4：编一次后放入 third_party/，必需）
+# webrtc-audio-processing 预编译产物（编一次后放入 third_party/，必需）
 # 兼容两种布局：直接放根目录，或 meson install 的 lib/ + include/ 结构；
 # 库名兼容带版本号（webrtc-audio-processing-2）与不带版本号两种。
 set(VC_APM_DIR "${CMAKE_SOURCE_DIR}/third_party/webrtc_apm")
@@ -114,7 +114,7 @@ if(VC_ABSL_LIBS)
 endif()
 
 # ---------------------------------------------------------------------------
-# 源文件（规格第 10 章工程结构）
+# 源文件
 # ---------------------------------------------------------------------------
 set(VC_SOURCES
     core/engine.cpp
@@ -251,7 +251,7 @@ if(WEBRTCVOICE_BUILD_TESTS)
     endif()
     add_test(NAME smoke COMMAND vc_smoke_test)
 
-    # Engine P2 回归：无信令禁止拨号、输入长度上限、信令连接状态回调
+    # 引擎回归：无信令禁止拨号、输入长度上限、信令连接状态回调
     add_executable(vc_engine_p2_test tests/engine_p2_test.c)
     target_link_libraries(vc_engine_p2_test PRIVATE WebRtcVoice)
     if(MSVC)
@@ -259,7 +259,7 @@ if(WEBRTCVOICE_BUILD_TESTS)
     endif()
     add_test(NAME engine_p2 COMMAND vc_engine_p2_test)
 
-    # 双引擎局域网回环（第 1 步完成标志）
+    # 双引擎局域网回环
     add_executable(vc_net_loopback_test tests/net_loopback_test.c)
     target_link_libraries(vc_net_loopback_test PRIVATE WebRtcVoice)
     if(MSVC)
@@ -267,7 +267,7 @@ if(WEBRTCVOICE_BUILD_TESTS)
     endif()
     add_test(NAME net_loopback COMMAND vc_net_loopback_test)
 
-    # 设备与编解码验证（第 2 步）：直接编译内部源，访问非导出类
+    # 设备与编解码验证：直接编译内部源，访问非导出类
     if(WIN32)
         set(VC_DEVICE_TEST_SRC audio/device_wasapi.cpp)
     else()
@@ -298,7 +298,7 @@ if(WEBRTCVOICE_BUILD_TESTS)
     endif()
     add_test(NAME selftest COMMAND vc_selftest_test)
 
-    # 播放节拍回归：假设备 + 虚拟时钟，断言泵帧严格 100 帧/秒（审计 P0）
+    # 播放节拍回归：假设备 + 虚拟时钟，断言泵帧严格 100 帧/秒
     find_package(Threads REQUIRED)
     add_executable(vc_pacing_test
         tests/playout_pacing_test.cpp
@@ -318,7 +318,7 @@ if(WEBRTCVOICE_BUILD_TESTS)
     endif()
     add_test(NAME pacing COMMAND vc_pacing_test)
 
-    # 媒体启动失败可观测：设备打开失败必须返回错误码并上报 VC_DEV_UNAVAILABLE（审计 P1-2/P1-3）
+    # 媒体启动失败可观测：设备打开失败必须返回错误码并上报 VC_DEV_UNAVAILABLE
     add_executable(vc_start_failure_test
         tests/start_failure_test.cpp
         tests/transport_stub.cpp
@@ -337,7 +337,7 @@ if(WEBRTCVOICE_BUILD_TESTS)
     endif()
     add_test(NAME start_failure COMMAND vc_start_failure_test)
 
-    # 回调线程自杀防护：回调内 Stop 自身不得死锁，销毁不得崩溃（审计 P1-3）
+    # 回调线程自杀防护：回调内 Stop 自身不得死锁，销毁不得崩溃
     add_executable(vc_callback_selfstop_test
         tests/callback_selfstop_test.cpp
         common/callback_thread.cpp)
@@ -349,7 +349,7 @@ if(WEBRTCVOICE_BUILD_TESTS)
     endif()
     add_test(NAME callback_selfstop COMMAND vc_callback_selfstop_test)
 
-    # 抖动缓冲重排/去重/预缓冲/丢包跳过（审计 P1-1，纯软件无设备依赖）
+    # 抖动缓冲重排/去重/预缓冲/丢包跳过
     add_executable(vc_jitter_test
         tests/jitter_test.cpp
         audio/jitter_buffer.cpp)
@@ -360,7 +360,7 @@ if(WEBRTCVOICE_BUILD_TESTS)
     endif()
     add_test(NAME jitter COMMAND vc_jitter_test)
 
-    # RTP 头完整解析：CSRC/扩展/padding/动态 PT/RTCP 识别（transport 审计 P1-1）
+    # RTP 头完整解析：CSRC/扩展/padding/动态 PT/RTCP 识别
     add_executable(vc_rtp_header_test
         tests/rtp_header_test.cpp
         transport/rtp_packet.cpp)
@@ -371,7 +371,7 @@ if(WEBRTCVOICE_BUILD_TESTS)
     endif()
     add_test(NAME rtp_header COMMAND vc_rtp_header_test)
 
-    # 状态机全迁移单测（规格 11.3）：直接编译内部源
+    # 状态机全迁移单测：直接编译内部源
     add_executable(vc_statemachine_test
         tests/statemachine_test.cpp
         core/call_statemachine.cpp)

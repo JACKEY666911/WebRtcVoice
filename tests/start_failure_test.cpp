@@ -1,5 +1,5 @@
 /*
- * start_failure_test.cpp —— 媒体管线启动失败可观测性回归（审计 P1-2/P1-3）
+ * start_failure_test.cpp —— 媒体管线启动失败可观测性回归
  *
  * 注入一个采集端点打开失败的假设备：
  *   - MediaPipeline::Start 必须返回 VC_ERR_MEDIA_DEVICE_OPEN，不得静默降级；

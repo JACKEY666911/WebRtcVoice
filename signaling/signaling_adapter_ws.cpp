@@ -37,7 +37,7 @@ constexpr int kHeartbeatTimeoutMs = 60000;
 constexpr int kBackoffBaseMs = 1000;
 constexpr int kBackoffMaxMs = 30000;
 
-/* 不可信服务端输入上限（与引擎侧保持一致，审计 P2-7） */
+/* 不可信服务端输入上限 */
 constexpr size_t kMaxMessageBytes = 1024 * 1024;
 constexpr size_t kMaxCallIdLen = 128;
 constexpr size_t kMaxPeerLen = 256;
@@ -59,7 +59,7 @@ int64_t NowMs() {
         .count();
 }
 
-/* JSON 取值助手：类型不符时返回 false/默认值，避免 value() 抛 type_error（审计 P2-6） */
+/* JSON 取值助手：类型不符时返回 false/默认值，避免 value() 抛 type_error */
 bool JsonString(const nlohmann::json& j, const char* key, std::string& out) {
     auto it = j.find(key);
     if (it == j.end() || !it->is_string()) {
@@ -100,7 +100,7 @@ struct WsCallbackScope {
     ~WsCallbackScope() { t_in_ws_callback = false; }
 };
 
-/* Sink 回调线程标记：回调内 SetSink(nullptr) 不得等待自身（审计 P2-8） */
+/* Sink 回调线程标记：回调内 SetSink(nullptr) 不得等待自身 */
 thread_local bool t_in_sink_callback = false;
 
 struct SinkCallbackScope {
@@ -117,7 +117,7 @@ public:
 
     int Connect(const std::string& url, const std::string& user_id,
                 const std::string& token) override {
-        /* 明文 ws:// 会暴露登录 token：显式告警，生产环境应使用 wss://（审计 P2-10） */
+        /* 明文 ws:// 会暴露登录 token：显式告警，生产环境应使用 wss:// */
         if (url.rfind("ws://", 0) == 0 && !token.empty()) {
             VC_LOGW("signaling uses plaintext ws:// with token; use wss:// in production");
         }
@@ -135,7 +135,7 @@ public:
             hb_ = std::thread([this, session] { HeartbeatLoop(session); });
         } else {
             /* 已有会话：仅更新凭据并唤醒退避等待；已建立的连接不会被主动断开，
-             * 新参数在下次重连时生效（审计 P3-2）。 */
+             * 新参数在下次重连时生效。 */
             reconfigure_.store(true);
             cv_.notify_all();
         }
@@ -153,17 +153,17 @@ public:
             stopping_.store(true);
             session_.fetch_add(1); /* 使旧会话回调/线程全部失效 */
             cv_.notify_all();
-            worker_started_ = false; /* 允许 Disconnect 后再次 Connect（审计 P1-1） */
+            worker_started_ = false; /* 允许 Disconnect 后再次 Connect */
             worker = std::move(worker_);
             hb = std::move(hb_);
-            /* 不驻留凭据：token 先覆写再释放（审计 P3-3） */
+            /* 不驻留凭据：token 先覆写再释放 */
             std::fill(token_.begin(), token_.end(), '\0');
             token_.clear();
             user_.clear();
             url_.clear();
             reconfigure_.store(false);
         }
-        /* 回调线程内不得 join（会等待自身/回调返回），detach 后由线程自行退出（审计 P1-2） */
+        /* 回调线程内不得 join（会等待自身/回调返回），detach 后由线程自行退出 */
         const auto self = std::this_thread::get_id();
         auto reap = [self](std::thread& t) {
             if (!t.joinable()) {
@@ -246,7 +246,7 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             sink_ = sink;
         }
-        /* SetSink(nullptr) 等待在途回调结束，保证宿主销毁桥接对象时无 UAF（审计 P2-8）；
+        /* SetSink(nullptr) 等待在途回调结束，保证宿主销毁桥接对象时无 UAF；
          * 在 sink 回调内调用时跳过等待（锁已由当前回调持有）。 */
         if (sink == nullptr && !t_in_sink_callback) {
             std::lock_guard<std::mutex> lk(sink_call_mu_);
@@ -262,7 +262,7 @@ private:
             if (!connected_.load() || !ws_) {
                 return VC_ERR_SIG_SEND;
             }
-            ws = ws_; /* 持锁拷贝：Run 线程清空/析构不会与发送竞争（审计 P0-1） */
+            ws = ws_; /* 持锁拷贝：Run 线程清空/析构不会与发送竞争 */
         }
         try {
             if (!ws->send(std::move(s))) {
@@ -276,7 +276,7 @@ private:
     }
 
     /* 统一 sink 分发：持有 sink_call_mu_ 直至回调返回，SetSink(nullptr) 据此等待
-     * 在途回调结束；sink 指针在锁内读取，避免悬垂（审计 P2-8）。 */
+     * 在途回调结束；sink 指针在锁内读取，避免悬垂。 */
     template <typename Fn>
     void Dispatch(Fn&& fn) {
         if (t_in_sink_callback) {
@@ -334,7 +334,7 @@ private:
                         return;
                     }
                 }
-                /* 主动 Connect 触发的唤醒不增加退避（审计 P3-1） */
+                /* 主动 Connect 触发的唤醒不增加退避 */
                 if (!reconfigure_.load()) {
                     backoff_ms_.store(std::min(backoff_ms * 2, kBackoffMaxMs));
                 }
@@ -358,7 +358,7 @@ private:
                 if (session_.load() != session) {
                     return;
                 }
-                ws_ = ws; /* 与 SendJson 的拷贝在同一把锁下交接（P0-1） */
+                ws_ = ws; /* 与 SendJson 的拷贝在同一把锁下交接 */
             }
             std::atomic<bool> closed{false};
             ws->onOpen([this, session]() {
@@ -426,7 +426,7 @@ private:
                 connected_.store(false);
                 closed.store(true);
                 cv_.notify_all();
-                ReportDisconnected(); /* 某些错误路径不触发 onClosed（审计 P2-5） */
+                ReportDisconnected(); /* 某些错误路径不触发 onClosed */
             });
 
             try {
@@ -472,7 +472,7 @@ private:
         }
     }
 
-    /* 心跳超时/鉴权失败时主动断开当前 WS，促使 Run 重连（审计 P2-3） */
+    /* 心跳超时/鉴权失败时主动断开当前 WS，促使 Run 重连 */
     void ForceReconnect() {
         std::shared_ptr<rtc::WebSocket> ws;
         {
@@ -514,7 +514,7 @@ private:
         }
         if (type == "login_ack") {
             if (JsonBool(j, "ok", false)) {
-                backoff_ms_.store(kBackoffBaseMs); /* 成功后退避复位（审计 P2-4） */
+                backoff_ms_.store(kBackoffBaseMs); /* 成功后退避复位 */
                 VC_LOGI("signaling login ok");
                 ReportAuth(true, VC_OK);
             } else {
@@ -588,7 +588,7 @@ private:
                 return;
             }
             const int64_t sent = hb_sent_ms_.load();
-            /* 已发心跳但此后无任何入站消息 → 判定半开连接（审计 P2-3） */
+            /* 已发心跳但此后无任何入站消息 → 判定半开连接 */
             if (sent != 0 && last_rx_ms_.load() < sent && now - sent > kHeartbeatTimeoutMs) {
                 VC_LOGW("signaling heartbeat timeout, reconnecting");
                 hb_sent_ms_.store(0);
@@ -626,15 +626,15 @@ private:
     SignalingSink* sink_ = nullptr;
 
     std::mutex send_mu_;
-    std::shared_ptr<rtc::WebSocket> ws_; /* 与 SendJson 在同一锁下交接（审计 P0-1） */
+    std::shared_ptr<rtc::WebSocket> ws_; /* 与 SendJson 在同一锁下交接 */
     std::atomic<bool> connected_{false};
     std::atomic<bool> reported_connected_{false}; /* OnSignalingConnected 去重 */
 
-    std::atomic<int> backoff_ms_{kBackoffBaseMs}; /* 登录成功后复位（审计 P2-4） */
+    std::atomic<int> backoff_ms_{kBackoffBaseMs}; /* 登录成功后复位 */
     std::atomic<int64_t> last_rx_ms_{0};          /* 最近一次入站消息时刻 */
     std::atomic<int64_t> hb_sent_ms_{0};          /* 未确认心跳的发送时刻，0 表示无 */
 
-    /* SetSink(nullptr) 与在途 sink 回调的交接锁（审计 P2-8） */
+    /* SetSink(nullptr) 与在途 sink 回调的交接锁 */
     std::mutex sink_call_mu_;
 };
 
@@ -719,7 +719,7 @@ VCCallHandle EngineBridge::HandleForCall(const std::string& call_id) {
 
 /* 发送侧实现（供静态入口调用） */
 int EngineBridge::SendOfferImpl(const std::string& peer, const std::string& sdp) {
-    /* 已有映射则复用 callId：ICE restart 的 send_offer 必须沿用同一通话（审计 P1-3） */
+    /* 已有映射则复用 callId：ICE restart 的 send_offer 必须沿用同一通话 */
     std::string call_id = CallIdForPeer(peer);
     if (call_id.empty()) {
         call_id = NewCallId();
@@ -764,7 +764,7 @@ void EngineBridge::OnSignalingAuth(bool ok, int code) {
     }
     VC_LOGE("signaling auth failed (code=%d)", code);
     if (engine_ != nullptr) {
-        vc_set_signaling_connected(engine_, 0); /* 鉴权失败立即视为信令不可用（审计 P2-1） */
+        vc_set_signaling_connected(engine_, 0); /* 鉴权失败立即视为信令不可用 */
     }
 }
 
@@ -806,7 +806,7 @@ void EngineBridge::OnRemoteHangup(const std::string& call_id, int reason) {
 void EngineBridge::OnRemoteBusy(const std::string& call_id) {
     const VCCallHandle h = HandleForCall(call_id);
     if (h != 0) {
-        vc_fail_call(engine_, h, VC_ERR_SIG_BUSY); /* 透传失败原因（审计 P2 补充） */
+        vc_fail_call(engine_, h, VC_ERR_SIG_BUSY); /* 透传失败原因 */
     }
     ClearCall(call_id);
 }

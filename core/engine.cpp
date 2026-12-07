@@ -26,7 +26,7 @@ int64_t NowMs() {
         .count();
 }
 
-/* 输入长度上限（审计 P2-7）：拒绝畸形/超长输入，避免内存放大 */
+/* 输入长度上限：拒绝畸形/超长输入，避免内存放大 */
 constexpr std::size_t kMaxPeerIdLen = 256;
 constexpr std::size_t kMaxSdpLen = 256 * 1024;
 constexpr std::size_t kMaxCandidateLen = 4096;
@@ -121,7 +121,7 @@ void Engine::Shutdown() {
         std::lock_guard<std::mutex> lk(mutex_);
         StopCallLocked();
         selftest_active_ = false;
-        /* 复位通话残留状态，保证再次 Init 时引擎处于干净 idle（审计 P2-5） */
+        /* 复位通话残留状态，保证再次 Init 时引擎处于干净 idle */
         current_call_ = 0;
         peer_id_.clear();
         muted_ = false;
@@ -150,7 +150,7 @@ int Engine::MakeCall(const char* peer_id, VCCallHandle* out) {
     if (selftest_active_) {
         return VC_ERR_INVALID_STATE; /* 自检测试占用媒体链路 */
     }
-    /* 未注入可用信令时不得静默发起"永远发不出 offer"的呼叫（审计 P2-6） */
+    /* 未注入可用信令时不得静默发起"永远发不出 offer"的呼叫 */
     if (!has_signaling_ || signaling_.send_offer == nullptr) {
         return VC_ERR_INVALID_STATE;
     }
@@ -189,7 +189,7 @@ int Engine::MakeCall(const char* peer_id, VCCallHandle* out) {
     void* ud = signaling_.user_data;
     std::string peer = peer_id_;
     const VCCallHandle call = *out;
-    /* 锁外调用用户信令回调，避免用户重入引擎时死锁（审计 P1-1） */
+    /* 锁外调用用户信令回调，避免用户重入引擎时死锁 */
     lk.unlock();
     const int send_rc = send_offer(peer.c_str(), offer.c_str(), ud);
     lk.lock();
@@ -217,11 +217,11 @@ int Engine::Answer(VCCallHandle call) {
     if (call != current_call_) {
         return VC_ERR_INVALID_ARG;
     }
-    /* 无传输的来电只能停在 ringing：不得先迁到 connecting 再返回成功（审计 P1-5） */
+    /* 无传输的来电只能停在 ringing：不得先迁到 connecting 再返回成功 */
     if (!transport_active_ || !transport_) {
         return VC_ERR_INVALID_STATE;
     }
-    /* 无法回送 answer 时不得接听（审计 P2-6） */
+    /* 无法回送 answer 时不得接听 */
     if (!has_signaling_ || signaling_.send_answer == nullptr) {
         return VC_ERR_INVALID_STATE;
     }
@@ -242,7 +242,7 @@ int Engine::Answer(VCCallHandle call) {
     void* ud = signaling_.user_data;
     std::string peer = peer_id_;
     const VCCallHandle call_id = call;
-    /* 锁外发送 answer，避免用户信令回调重入引擎造成死锁（审计 P1-1） */
+    /* 锁外发送 answer，避免用户信令回调重入引擎造成死锁 */
     lk.unlock();
     const int send_rc = has_signal ? send_answer(peer.c_str(), answer.c_str(), ud) : 0;
     lk.lock();
@@ -285,7 +285,7 @@ int Engine::Hangup(VCCallHandle call, int reason) {
     std::string peer = peer_id_;
     StopCallLocked();
     FinishCallLocked();
-    /* 锁外发送 hangup，避免持锁调用用户信令回调（审计 P1-1） */
+    /* 锁外发送 hangup，避免持锁调用用户信令回调 */
     lk.unlock();
     if (has_signal) {
         send_hangup(peer.c_str(), reason, ud);
@@ -511,7 +511,7 @@ int Engine::OnRemoteSdp(VCCallHandle call, const char* sdp) {
     if (sm_.State() == VC_STATE_CALLING) {
         /* 主叫收到被叫 answer：calling -> connecting */
         if (!transport_active_ || !transport_) {
-            return VC_ERR_INVALID_STATE; /* 无传输不得停在半连接状态（审计 P1-5） */
+            return VC_ERR_INVALID_STATE; /* 无传输不得停在半连接状态 */
         }
         if (!sm_.Handle(CallEvent::RemoteAnswer)) {
             return VC_ERR_INVALID_STATE;
@@ -547,7 +547,7 @@ int Engine::OnRemoteSdp(VCCallHandle call, const char* sdp) {
                 auto send_answer = signaling_.send_answer;
                 void* ud = signaling_.user_data;
                 std::string peer = peer_id_;
-                /* 锁外发送，避免持锁调用用户信令回调（审计 P1-1） */
+                /* 锁外发送，避免持锁调用用户信令回调 */
                 lk.unlock();
                 send_answer(peer.c_str(), answer.c_str(), ud);
                 lk.lock();
@@ -679,7 +679,7 @@ void Engine::CallListener::OnIceCandidate(const std::string& candidate) {
             send_ice = e->signaling_.send_ice;
             ud = e->signaling_.user_data;
         }
-        /* 锁外调用用户信令回调（审计 P1-1） */
+        /* 锁外调用用户信令回调 */
         if (send_ice(peer.c_str(), candidate.c_str(), ud) != 0) {
             VC_LOGW("send_ice failed, peer=%s", peer.c_str());
         }
@@ -732,7 +732,7 @@ void Engine::HandleIceStateLocked(VCIceState state) {
     if (state == VC_ICE_FAILED) {
         const VCCallState s = sm_.State();
         if (s != VC_STATE_IDLE && s != VC_STATE_CLOSED) {
-            /* 统一失败出口：关 transport、停管线、复位状态（审计 P0-2/P1-6） */
+            /* 统一失败出口：关 transport、停管线、复位状态 */
             FailCallLocked(VC_ERR_NET_ICE_FAILED);
         }
     }
@@ -741,12 +741,12 @@ void Engine::HandleIceStateLocked(VCIceState state) {
 void Engine::HandleConnectedLocked() {
     if (sm_.State() == VC_STATE_CONNECTING) {
         sm_.Handle(CallEvent::IceConnected); /* connecting -> connected */
-        ice_deadline_ms_.store(0);           /* 清除连接超时，避免空操作回调（审计 P3-5） */
+        ice_deadline_ms_.store(0);           /* 清除连接超时，避免空操作回调 */
         VC_LOGI("call connected (ICE+DTLS ready)");
     }
     if (ice_restarting_) {
         ice_restarting_ = false;
-        ice_deadline_ms_.store(0); /* ICE restart 完成，取消独立超时（审计 P2-8） */
+        ice_deadline_ms_.store(0); /* ICE restart 完成，取消独立超时 */
         VC_LOGI("ICE restart completed");
     }
 }
@@ -762,13 +762,13 @@ void Engine::HandleDisconnectedLocked() {
         std::string offer;
         if (transport_->RestartIce(offer) == VC_OK) {
             ice_restarting_ = true;
-            /* ICE restart 独立超时：挂起不恢复时由 HandleIceTimeoutLocked 终止（审计 P2-8） */
+            /* ICE restart 独立超时：挂起不恢复时由 HandleIceTimeoutLocked 终止 */
             ice_deadline_ms_.store(NowMs() + config_.ice_timeout_ms);
             auto cb = signaling_.send_offer;
             void* ud = signaling_.user_data;
             std::string peer = peer_id_;
             const VCCallHandle call = current_call_;
-            /* 已持锁：offer 发送投递到回调线程，失败后再回锁终止通话（审计 P1-1） */
+            /* 已持锁：offer 发送投递到回调线程，失败后再回锁终止通话 */
             callback_thread_.Post([this, cb, peer = std::move(peer),
                                    offer = std::move(offer), ud, call]() {
                 if (cb(peer.c_str(), offer.c_str(), ud) == 0) {
@@ -806,7 +806,7 @@ int Engine::StartMediaLocked() {
             callback_thread_.Post([cb, event, ud]() { cb(event, ud); });
         });
     });
-    /* 把协商结果交给管线：动态 PT 与 transport 一致的 SSRC（审计 P1-2 / P2-2） */
+    /* 把协商结果交给管线：动态 PT 与 transport 一致的 SSRC */
     pipeline_->SetLocalSsrc(transport_->LocalSsrc());
     pipeline_->SetPayloadType(transport_->NegotiatedPayloadType());
     const int rc = pipeline_->Start(config_, transport_.get());
@@ -823,7 +823,7 @@ int Engine::StartMediaLocked() {
 }
 
 void Engine::StopCallLocked() {
-    /* 顺序关键（审计 P0-1/P1-6）：
+    /* 顺序关键：
      * 1) 代次自增：在途/排队事件立即失效；
      * 2) 摘 pipeline_raw_：新 RTP 回调直接跳过；
      * 3) 关闭 transport：join 网络线程，在途 OnRtpPacket 全部结束后才继续；
@@ -847,7 +847,7 @@ void Engine::FailCallLocked(int errcode) {
     if (s == VC_STATE_IDLE || s == VC_STATE_CLOSED) {
         return;
     }
-    /* 先派发失败原因，再派发 CLOSED，UI 不会先看到关闭再看到失败（审计 P2-12） */
+    /* 先派发失败原因，再派发 CLOSED，UI 不会先看到关闭再看到失败 */
     PostCallFailed(errcode);
     sm_.Handle(CallEvent::Failure);
     StopCallLocked();
@@ -861,7 +861,7 @@ void Engine::PostHangupLocked(int reason) {
     auto cb = signaling_.send_hangup;
     void* ud = signaling_.user_data;
     std::string peer = peer_id_;
-    /* 投递到回调线程，避免持 mutex_ 调用用户信令回调（审计 P1-1） */
+    /* 投递到回调线程，避免持 mutex_ 调用用户信令回调 */
     callback_thread_.Post([cb, peer = std::move(peer), reason, ud]() {
         cb(peer.c_str(), reason, ud);
     });
@@ -934,7 +934,7 @@ void Engine::HandleIceTimeoutLocked() {
         VC_LOGW("ice timeout, call=%u", static_cast<unsigned>(current_call_));
         FailCallLocked(VC_ERR_NET_ICE_FAILED);
     } else if (s == VC_STATE_CONNECTED && ice_restarting_) {
-        /* ICE restart 长期未恢复：按断线处理（审计 P2-8） */
+        /* ICE restart 长期未恢复：按断线处理 */
         VC_LOGW("ice restart timeout, call=%u", static_cast<unsigned>(current_call_));
         FailCallLocked(VC_ERR_NET_DISCONNECTED);
     }
@@ -963,7 +963,7 @@ void Engine::HandleStatsTickLocked() {
         void* ud = callbacks_.user_data;
         const VCCallHandle call = current_call_;
         auto stats = std::make_shared<VCNetStats>(st);
-        /* 执行前复核通话身份：结束后不再派发旧通话的统计（审计 P2-10） */
+        /* 执行前复核通话身份：结束后不再派发旧通话的统计 */
         callback_thread_.Post([this, cb, call, stats, ud]() {
             {
                 std::lock_guard<std::mutex> lk(mutex_);
@@ -994,7 +994,7 @@ void Engine::HandleStatsTickLocked() {
 
 void Engine::FinishCallLocked() {
     /* 先派发 closed -> idle，此时 current_call_ 仍保留，
-     * 保证 on_call_state(IDLE) 的 call 与其他状态一致（审计 P2-10） */
+     * 保证 on_call_state(IDLE) 的 call 与其他状态一致 */
     sm_.Handle(CallEvent::Reset);
     current_call_ = 0;
     peer_id_.clear();

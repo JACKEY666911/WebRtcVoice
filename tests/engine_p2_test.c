@@ -1,5 +1,5 @@
 /*
- * engine_p2_test.c —— Engine P2 修复回归
+ * engine_p2_test.c —— 引擎防御性回归
  *
  * 覆盖：
  *   - 未注入信令（或 send_offer 为空）时 vc_make_call 必须返回 VC_ERR_INVALID_STATE；
@@ -48,7 +48,7 @@ static int FakeSendOffer(const char* peer, const char* sdp, void* ud) {
 }
 
 int main(void) {
-    printf("WebRtcVoice engine P2 test\n");
+    printf("WebRtcVoice engine regression test\n");
 
     VCConfig cfg = {0};
     VCEngine* e = vc_engine_create(&cfg);

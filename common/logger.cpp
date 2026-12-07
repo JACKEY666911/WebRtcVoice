@@ -55,7 +55,7 @@ void Logger::Write(int level, const char* fmt, ...) {
         if (level < level_) {
             return;
         }
-        /* 锁内只做快照：用户回调必须在锁外执行（审计 P2-2） */
+        /* 锁内只做快照：用户回调必须在锁外执行 */
         cb = cb_;
         cb_ud = cb_ud_;
     }

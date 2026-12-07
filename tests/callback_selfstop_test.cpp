@@ -1,5 +1,5 @@
 /*
- * callback_selfstop_test.cpp —— 回调线程自杀防护回归（审计 P1-3）
+ * callback_selfstop_test.cpp —— 回调线程自杀防护回归
  *
  * 用户在回调内销毁引擎时，CallbackThread::Stop 会由回调线程自身调用。
  * 旧实现会 join 自身造成死锁；修复后必须能正常返回，且后续析构不崩溃。
@@ -12,7 +12,7 @@
 #include <thread>
 
 int main() {
-    /* P2-4：队列上限——消费者被阻塞时狂投递，必须丢弃而不是无限增长 */
+    /* 队列上限——消费者被阻塞时狂投递，必须丢弃而不是无限增长 */
     {
         vc::CallbackThread overflow;
         overflow.Start();

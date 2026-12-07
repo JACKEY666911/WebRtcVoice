@@ -105,7 +105,7 @@ public:
 private:
     std::string CallIdForPeer(const std::string& peer);
     void MapPeerCall(const std::string& peer, const std::string& call_id);
-    /* 通话结束时清理 peer/call/handle 映射，避免 callId 无限增长与陈旧映射（审计 P1-3） */
+    /* 通话结束时清理 peer/call/handle 映射，避免 callId 无限增长与陈旧映射 */
     void ClearCall(const std::string& call_id);
     VCCallHandle HandleForCall(const std::string& call_id);
 

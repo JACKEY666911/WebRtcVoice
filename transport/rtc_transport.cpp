@@ -7,7 +7,7 @@
  *     被叫：SetRemoteSdp(offer) 时由 libdatachannel 按远端 mid/PT 自动建 Track；
  *   - PT 与 mid 均从协商结果动态获取，不再硬编码进 RTP/ICE 路径；
  *   - RTCP：Track 挂 RtcpReceivingSession + RtcpSrReporter，收 RR/发 SR，
- *     由 MediaHandler 吞掉 RTCP，onMessage 只交付 RTP（审计 P2-1/P2-2）；
+ *     由 MediaHandler 吞掉 RTCP，onMessage 只交付 RTP；
  *   - 统计：RFC 3550 接收序号算法（乱序/重复/回绕），RTT 取 RR 的 LSR/DLSR。
  *
  * 依赖 libdatachannel（CMake 必需，缺失 configure 报错）。
@@ -51,7 +51,7 @@ void GlobalUnref() {
         last = (--g_ldc_refs == 0);
     }
     /* Cleanup 会 join libdatachannel 线程：绝不能在持有 g_ldc_mu 时执行，
-     * 否则回调线程内的销毁会与下一次 Create 互相等待（审计 P2-6） */
+     * 否则回调线程内的销毁会与下一次 Create 互相等待 */
     if (last) {
         rtc::Cleanup().wait();
     }
@@ -107,7 +107,7 @@ int OpusPayloadType(const rtc::Description::Media& media, int fallback) {
 
 struct RtcTransport::Impl : public std::enable_shared_from_this<RtcTransport::Impl> {
     /* RTCP 观测器：链在 RtcpReceivingSession/RtcpSrReporter 之后，
-     * incomingChain 中先于它们执行，可在 RR 被吞掉前计算 RTT（P2-2） */
+     * incomingChain 中先于它们执行，可在 RR 被吞掉前计算 RTT */
     class RtcpObserver final : public rtc::MediaHandler {
     public:
         explicit RtcpObserver(std::weak_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -171,10 +171,10 @@ struct RtcTransport::Impl : public std::enable_shared_from_this<RtcTransport::Im
     uint32_t local_ssrc = 0;
     std::atomic<bool> disconnected_notified{false};
 
-    /* 被叫在 Track 建立前到达的候选，建立后按协商 mid 补挂（P1-2） */
+    /* 被叫在 Track 建立前到达的候选，建立后按协商 mid 补挂 */
     std::vector<std::string> pending_candidates;
 
-    /* ICE restart 结果校验（P2-8） */
+    /* ICE restart 结果校验 */
     bool restart_pending = false;
     std::string remote_ufrag;
     bool has_remote_ufrag = false;
@@ -242,7 +242,7 @@ struct RtcTransport::Impl : public std::enable_shared_from_this<RtcTransport::Im
                       std::memory_order_relaxed);
     }
 
-    /* RFC 3550 序号跟踪：区分乱序/重复/回绕，迟到包回补丢失计数（P2-3） */
+    /* RFC 3550 序号跟踪：区分乱序/重复/回绕，迟到包回补丢失计数 */
     void UpdateSeq(uint16_t seq) {
         constexpr uint32_t kSeqMod = 65536;
         constexpr uint16_t kMaxDropout = 3000;
@@ -313,7 +313,7 @@ struct RtcTransport::Impl : public std::enable_shared_from_this<RtcTransport::Im
         last_arrival_ms = now;
     }
 
-    /* 解析 RTP 头更新统计；RTCP 与非法包直接跳过（P2-1） */
+    /* 解析 RTP 头更新统计；RTCP 与非法包直接跳过 */
     void OnIncomingRtp(const uint8_t* data, std::size_t len) {
         if (data == nullptr || len < RtpPacket::kHeaderSize) {
             return;
@@ -475,7 +475,7 @@ int RtcTransport::Create(const VCConfig& cfg, Listener* listener, bool as_answer
             case rtc::PeerConnection::State::Disconnected:
             case rtc::PeerConnection::State::Failed:
             case rtc::PeerConnection::State::Closed:
-                /* 正常关闭/失败/断开都收敛到唯一的 OnDisconnected（审计 P2-5）；
+                /* 正常关闭/失败/断开都收敛到唯一的 OnDisconnected；
                  * ICE 状态变化会独立上报 Failed，避免重复失败链路 */
                 if (!self->disconnected_notified.exchange(true, std::memory_order_relaxed)) {
                     l->OnDisconnected();
@@ -583,12 +583,12 @@ int RtcTransport::SetRemoteSdp(const std::string& sdp, bool as_offer) {
         return VC_ERR_NOT_INITIALIZED;
     }
     if (sdp.size() > kMaxSdpLen) {
-        return VC_ERR_INVALID_ARG; /* 不可信信令输入上限（P2-7） */
+        return VC_ERR_INVALID_ARG; /* 不可信信令输入上限 */
     }
     try {
         rtc::Description desc(sdp, as_offer ? rtc::Description::Type::Offer
                                             : rtc::Description::Type::Answer);
-        /* ICE restart answer 结果校验：必须携带新的 ICE 凭据（P2-8） */
+        /* ICE restart answer 结果校验：必须携带新的 ICE 凭据 */
         if (!as_offer && impl_->restart_pending) {
             const auto ufrag = desc.iceUfrag();
             const auto pwd = desc.icePwd();
@@ -627,9 +627,9 @@ int RtcTransport::AddRemoteIceCandidate(const std::string& candidate) {
         return VC_ERR_NOT_INITIALIZED;
     }
     if (candidate.size() > kMaxCandidateLen) {
-        return VC_ERR_INVALID_ARG; /*（P2-7） */
+        return VC_ERR_INVALID_ARG; /* */
     }
-    /* 被叫可能先收到候选、后收到 offer：暂存，Track 建立后补挂（P1-2） */
+    /* 被叫可能先收到候选、后收到 offer：暂存，Track 建立后补挂 */
     if (!impl_->track) {
         impl_->pending_candidates.push_back(candidate);
         return VC_OK;
@@ -752,7 +752,7 @@ void RtcTransport::Close() {
         VC_LOGW("RtcTransport close: %s", e.what());
     }
     /* 析构 PeerConnection 会 join 其处理线程，此后无在途回调；
-     * 回调闭包持有 weak_ptr，不会延长 Impl 生命周期（P2-4） */
+     * 回调闭包持有 weak_ptr，不会延长 Impl 生命周期 */
     impl->track.reset();
     impl->pc.reset();
     if (impl->global_ref) {

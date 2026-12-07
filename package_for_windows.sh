@@ -10,7 +10,7 @@
 #   - WebRtcVoice-*.tar.gz                 双向交付包自身
 # 保留内容：
 #   - .git                        版本历史（约 1MB），便于 Windows 侧继续开发
-#   - README.md / *.md            文档随源码保留（README、V1、开发说明、审计报告）
+#   - README.md / *.md            文档随源码保留（README、V1、开发说明）
 #   - third_party/*.tar.gz        依赖源码包（版本锁定，Windows 侧离线重建用）：
 #       libdatachannel-0.25.0-full.tar.gz       完整源码包（已含 deps 子模块），离线首选
 #       libdatachannel-0.25.0.tar.gz            实现按 v0.25 特定行为编写，不用浮动版本

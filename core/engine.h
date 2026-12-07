@@ -49,7 +49,7 @@ public:
 
     /* 信令注入与喂入 */
     int SetSignaling(const VCSignaling* sig);
-    /* 由信令适配器上报连接状态，触发 on_signaling_conn（审计 P2-13） */
+    /* 由信令适配器上报连接状态，触发 on_signaling_conn */
     int SetSignalingConnected(int connected);
     int OnIncomingCall(const char* peer_id, const char* sdp, VCCallHandle* out);
     int OnRemoteSdp(VCCallHandle call, const char* sdp);
@@ -87,7 +87,7 @@ public:
 
     /* 通话终止唯一出口（持锁调用）：先失效并摘除管线指针 -> 关闭 transport
      * （join 网络线程，确保在途 OnRtpPacket 已结束）-> 再销毁管线 -> 释放监听器。
-     * 该顺序是 P0-1（OnRtpPacket 与管线析构竞争）的结构性保证。 */
+     * 该顺序是避免 OnRtpPacket 与管线析构竞争的结构性保证。 */
     void StopCallLocked();
     /* 失败终止：状态机 Failure -> on_call_failed -> StopCallLocked -> Finish。 */
     void FailCallLocked(int errcode);

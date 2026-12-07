@@ -62,7 +62,7 @@ void CallbackThread::Post(std::function<void()> fn) {
             return;
         }
         if (st->queue.size() >= State::kMaxPending) {
-            /* 丢弃最新事件：保护内存与回调延迟，不阻塞生产者（审计 P2-4） */
+            /* 丢弃最新事件：保护内存与回调延迟，不阻塞生产者 */
             dropped_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
